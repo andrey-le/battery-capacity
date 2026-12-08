@@ -1,0 +1,4 @@
+# Link the Microsoft C runtime statically so battery.exe does not require
+# the Visual C++ Redistributable at runtime.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

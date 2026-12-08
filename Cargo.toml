@@ -1,0 +1,17 @@
+[package]
+name = "battery-capacity"
+version = "1.0.1"
+edition = "2021"
+description = "Reads the battery full charge capacity via WMI and divides it by a CLI divisor"
+license = "MIT"
+
+[[bin]]
+name = "battery"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
