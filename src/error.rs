@@ -2,6 +2,14 @@ use std::fmt;
 
 use crate::battery::BatteryError;
 
+/// Short usage reminder printed after a usage error.
+const USAGE: &str = "\
+Использование:
+  battery.exe <divisor>
+  battery.exe --all [divisor]
+  battery.exe --json [divisor]
+  battery.exe --help";
+
 /// Errors that can be reported by the command-line utility.
 #[derive(Debug)]
 pub enum AppError {
@@ -43,10 +51,7 @@ impl fmt::Display for AppError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Usage(message) => {
-                write!(
-                    f,
-                    "ошибка использования: {message}\nИспользование: battery.exe <divisor>"
-                )
+                write!(f, "ошибка использования: {message}\n{USAGE}")
             }
             Self::InvalidArgument(message) => write!(f, "ошибка аргумента: {message}"),
             Self::DivisionByZero => {

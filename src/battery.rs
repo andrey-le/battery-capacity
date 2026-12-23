@@ -1,4 +1,4 @@
-//! Reading the battery full charge capacity through WMI/COM.
+//! Reading battery data through WMI/COM.
 //!
 //! The implementation talks to WMI directly through the COM interfaces
 //! `IWbemLocator`, `IWbemServices`, `IEnumWbemClassObject` and
@@ -39,6 +39,7 @@ const VT_I4: u16 = 3;
 const VT_R4: u16 = 4;
 const VT_R8: u16 = 5;
 const VT_BSTR: u16 = 8;
+const VT_BOOL: u16 = 11;
 const VT_UI2: u16 = 18;
 const VT_UI4: u16 = 19;
 const VT_I8: u16 = 20;
@@ -412,14 +413,14 @@ unsafe extern "system" {
     fn VariantClear(pvarg: *mut Variant) -> Hresult;
 }
 
-/// Errors produced while reading the battery capacity.
+/// Errors produced while reading the battery data.
 #[derive(Debug)]
 pub enum BatteryError {
     /// WMI is available, but there is no BatteryFullChargedCapacity instance.
     NotFound,
     /// COM/WMI initialization or a WMI call failed.
     Wmi(String),
-    /// The property exists but its value is zero, missing, or not a valid uint32.
+    /// A property exists but its value is zero, missing, or not a valid number.
     InvalidCapacity(String),
 }
 
@@ -435,33 +436,193 @@ impl fmt::Display for BatteryError {
 
 impl std::error::Error for BatteryError {}
 
+/// A connection to the `ROOT\WMI` namespace.
+///
+/// The connection keeps COM initialized for its whole lifetime. Fields are
+/// declared in drop order: the WMI services must be released before
+/// `CoUninitialize` runs.
+pub struct Wmi {
+    services: ComPtr<IWbemServices>,
+    _com: ComGuard,
+}
+
+impl Wmi {
+    /// Initializes COM and connects to `ROOT\WMI`.
+    pub fn connect() -> Result<Self, BatteryError> {
+        let com = ComGuard::new()?;
+        let locator = create_locator()?;
+        let services = connect_server(&locator)?;
+
+        // Best-effort proxy security. Local WMI normally works without it, so a
+        // failure here is not fatal; the following query will report the real
+        // error.
+        unsafe {
+            let _ = CoSetProxyBlanket(
+                services.as_ptr() as *mut c_void,
+                RPC_C_AUTHN_WINNT,
+                RPC_C_AUTHZ_NONE,
+                null(),
+                RPC_C_AUTHN_LEVEL_CALL,
+                RPC_C_IMP_LEVEL_IMPERSONATE,
+                null_mut(),
+                EOAC_NONE,
+            );
+        }
+
+        Ok(Self {
+            services,
+            _com: com,
+        })
+    }
+
+    /// Runs `SELECT <properties> FROM <class>` and returns every instance.
+    ///
+    /// A class that does not exist on this machine is not an error: battery
+    /// classes are optional and depend on the ACPI driver, so an empty vector
+    /// is returned instead.
+    pub fn instances(
+        &self,
+        class: &str,
+        properties: &[&str],
+    ) -> Result<Vec<Instance>, BatteryError> {
+        let query = format!("SELECT {} FROM {}", properties.join(", "), class);
+        let Some(enumerator) = self.exec_query(&query)? else {
+            return Ok(Vec::new());
+        };
+
+        let mut instances = Vec::new();
+        while let Some(object) = next_object(&enumerator)? {
+            instances.push(Instance { object });
+        }
+        Ok(instances)
+    }
+
+    fn exec_query(
+        &self,
+        query: &str,
+    ) -> Result<Option<ComPtr<IEnumWbemClassObject>>, BatteryError> {
+        let language = Bstr::new("WQL")?;
+        let query_bstr = Bstr::new(query)?;
+        let mut raw: *mut c_void = null_mut();
+        let vtbl = unsafe { &*(*self.services.as_ptr()).vtbl };
+        let hr = unsafe {
+            (vtbl.exec_query)(
+                self.services.as_ptr() as *mut c_void,
+                language.as_ptr(),
+                query_bstr.as_ptr(),
+                WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY,
+                null_mut(),
+                &mut raw,
+            )
+        };
+        if hr < 0 {
+            if hr == WBEM_E_NOT_FOUND || hr == WBEM_E_INVALID_CLASS {
+                return Ok(None);
+            }
+            return Err(BatteryError::Wmi(format!(
+                "ExecQuery({query}) завершился с HRESULT {}",
+                hresult_hex(hr)
+            )));
+        }
+
+        let ptr = raw as *mut IEnumWbemClassObject;
+        match unsafe { ComPtr::from_raw(ptr) } {
+            Some(enumerator) => Ok(Some(enumerator)),
+            None => Err(BatteryError::Wmi(
+                "ExecQuery вернул null-указатель перечислителя".to_string(),
+            )),
+        }
+    }
+}
+
+/// One WMI instance returned by a query.
+pub struct Instance {
+    object: ComPtr<IWbemClassObject>,
+}
+
+impl Instance {
+    /// Reads a property as a raw `VARIANT`, returning the failing HRESULT.
+    fn variant(&self, name: &str) -> Result<VariantGuard, Hresult> {
+        let name = wide_null(name);
+        let mut variant = VariantGuard::new();
+        let vtbl = unsafe { &*(*self.object.as_ptr()).vtbl };
+        let hr = unsafe {
+            (vtbl.get)(
+                self.object.as_ptr() as *mut c_void,
+                name.as_ptr(),
+                0,
+                variant.as_mut_ptr(),
+                null_mut(),
+                null_mut(),
+            )
+        };
+        if hr < 0 {
+            Err(hr)
+        } else {
+            Ok(variant)
+        }
+    }
+
+    /// Reads an unsigned integer property.
+    ///
+    /// Returns `None` when the property is missing, has an unexpected type, or
+    /// does not fit into `u32`.
+    pub fn u32(&self, name: &str) -> Option<u32> {
+        let variant = self.variant(name).ok()?;
+        u32::try_from(variant_to_u64(variant.get()).ok()?).ok()
+    }
+
+    /// Reads a signed integer property.
+    pub fn i64(&self, name: &str) -> Option<i64> {
+        let variant = self.variant(name).ok()?;
+        variant_to_i64(variant.get()).ok()
+    }
+
+    /// Reads a boolean property.
+    pub fn bool(&self, name: &str) -> Option<bool> {
+        let variant = self.variant(name).ok()?;
+        variant_to_bool(variant.get()).ok()
+    }
+
+    /// Reads a string property.
+    pub fn string(&self, name: &str) -> Option<String> {
+        let variant = self.variant(name).ok()?;
+        variant_to_string(variant.get()).ok()
+    }
+
+    /// Reads `FullChargedCapacity` with the strict validation used by the
+    /// legacy single-value mode.
+    pub fn full_charged_capacity(&self) -> Result<u32, BatteryError> {
+        match self.variant("FullChargedCapacity") {
+            Ok(variant) => capacity_from_variant(variant.get()),
+            Err(hr)
+                if hr == WBEM_E_NOT_FOUND
+                    || hr == WBEM_E_INVALID_PROPERTY
+                    || hr == WBEM_E_INVALID_PROPERTY_TYPE =>
+            {
+                Err(BatteryError::InvalidCapacity(
+                    "свойство FullChargedCapacity отсутствует или имеет неверный тип".to_string(),
+                ))
+            }
+            Err(hr) => Err(BatteryError::Wmi(format!(
+                "IWbemClassObject::Get(FullChargedCapacity) завершился с HRESULT {}",
+                hresult_hex(hr)
+            ))),
+        }
+    }
+}
+
 /// Reads `FullChargedCapacity` from `root\WMI` class
 /// `BatteryFullChargedCapacity`.
 ///
 /// The returned value is the battery's full charge capacity in mWh.
 pub fn read_full_charged_capacity() -> Result<u32, BatteryError> {
-    let _com = ComGuard::new()?;
-    let locator = create_locator()?;
-    let services = connect_server(&locator)?;
-
-    // Best-effort proxy security. Local WMI normally works without it, so a
-    // failure here is not fatal; the following query will report the real error.
-    unsafe {
-        let _ = CoSetProxyBlanket(
-            services.as_ptr() as *mut c_void,
-            RPC_C_AUTHN_WINNT,
-            RPC_C_AUTHZ_NONE,
-            null(),
-            RPC_C_AUTHN_LEVEL_CALL,
-            RPC_C_IMP_LEVEL_IMPERSONATE,
-            null_mut(),
-            EOAC_NONE,
-        );
-    }
-
-    let enumerator = exec_query(&services)?;
-    let object = next_object(&enumerator)?;
-    get_capacity(&object)
+    let wmi = Wmi::connect()?;
+    let instances = wmi.instances("BatteryFullChargedCapacity", &["FullChargedCapacity"])?;
+    let Some(instance) = instances.first() else {
+        return Err(BatteryError::NotFound);
+    };
+    instance.full_charged_capacity()
 }
 
 fn create_locator() -> Result<ComPtr<IWbemLocator>, BatteryError> {
@@ -518,42 +679,9 @@ fn connect_server(locator: &ComPtr<IWbemLocator>) -> Result<ComPtr<IWbemServices
     })
 }
 
-fn exec_query(
-    services: &ComPtr<IWbemServices>,
-) -> Result<ComPtr<IEnumWbemClassObject>, BatteryError> {
-    let language = Bstr::new("WQL")?;
-    let query = Bstr::new("SELECT FullChargedCapacity FROM BatteryFullChargedCapacity")?;
-    let mut raw: *mut c_void = null_mut();
-    let vtbl = unsafe { &*(*services.as_ptr()).vtbl };
-    let hr = unsafe {
-        (vtbl.exec_query)(
-            services.as_ptr() as *mut c_void,
-            language.as_ptr(),
-            query.as_ptr(),
-            WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY,
-            null_mut(),
-            &mut raw,
-        )
-    };
-    if hr < 0 {
-        if hr == WBEM_E_NOT_FOUND || hr == WBEM_E_INVALID_CLASS {
-            return Err(BatteryError::NotFound);
-        }
-        return Err(BatteryError::Wmi(format!(
-            "ExecQuery(BatteryFullChargedCapacity) завершился с HRESULT {}",
-            hresult_hex(hr)
-        )));
-    }
-
-    let ptr = raw as *mut IEnumWbemClassObject;
-    unsafe { ComPtr::from_raw(ptr) }.ok_or_else(|| {
-        BatteryError::Wmi("ExecQuery вернул null-указатель перечислителя".to_string())
-    })
-}
-
 fn next_object(
     enumerator: &ComPtr<IEnumWbemClassObject>,
-) -> Result<ComPtr<IWbemClassObject>, BatteryError> {
+) -> Result<Option<ComPtr<IWbemClassObject>>, BatteryError> {
     let mut raw: *mut c_void = null_mut();
     let mut returned: u32 = 0;
     let vtbl = unsafe { &*(*enumerator.as_ptr()).vtbl };
@@ -568,7 +696,7 @@ fn next_object(
     };
     if hr < 0 {
         if hr == WBEM_E_NOT_FOUND || hr == WBEM_E_INVALID_CLASS {
-            return Err(BatteryError::NotFound);
+            return Ok(None);
         }
         return Err(BatteryError::Wmi(format!(
             "IEnumWbemClassObject::Next завершился с HRESULT {}",
@@ -576,85 +704,15 @@ fn next_object(
         )));
     }
     if returned == 0 || raw.is_null() {
-        return Err(BatteryError::NotFound);
+        return Ok(None);
     }
 
     let ptr = raw as *mut IWbemClassObject;
-    unsafe { ComPtr::from_raw(ptr) }.ok_or_else(|| {
-        BatteryError::Wmi("IEnumWbemClassObject::Next вернул null-указатель".to_string())
-    })
-}
-
-fn get_capacity(object: &ComPtr<IWbemClassObject>) -> Result<u32, BatteryError> {
-    let name = wide_null("FullChargedCapacity");
-    let mut variant = VariantGuard::new();
-    let vtbl = unsafe { &*(*object.as_ptr()).vtbl };
-    let hr = unsafe {
-        (vtbl.get)(
-            object.as_ptr() as *mut c_void,
-            name.as_ptr(),
-            0,
-            variant.as_mut_ptr(),
-            null_mut(),
-            null_mut(),
-        )
-    };
-    if hr < 0 {
-        if hr == WBEM_E_NOT_FOUND
-            || hr == WBEM_E_INVALID_PROPERTY
-            || hr == WBEM_E_INVALID_PROPERTY_TYPE
-        {
-            return Err(BatteryError::InvalidCapacity(
-                "свойство FullChargedCapacity отсутствует или имеет неверный тип".to_string(),
-            ));
-        }
-        return Err(BatteryError::Wmi(format!(
-            "IWbemClassObject::Get(FullChargedCapacity) завершился с HRESULT {}",
-            hresult_hex(hr)
-        )));
-    }
-
-    capacity_from_variant(variant.get())
+    Ok(unsafe { ComPtr::from_raw(ptr) })
 }
 
 fn capacity_from_variant(variant: &Variant) -> Result<u32, BatteryError> {
-    let value = unsafe {
-        match variant.vt {
-            VT_I2 => signed_to_u64(variant.data.i_val as i64)?,
-            VT_UI2 => variant.data.ui_val as u64,
-            VT_I4 | VT_INT => signed_to_u64(variant.data.l_val as i64)?,
-            VT_UI4 | VT_UINT => variant.data.ul_val as u64,
-            VT_I8 => signed_to_u64(variant.data.ll_val)?,
-            VT_UI8 => variant.data.ull_val,
-            VT_R4 => float_to_u64(variant.data.flt_val as f64)?,
-            VT_R8 => float_to_u64(variant.data.dbl_val)?,
-            VT_BSTR => {
-                let ptr = variant.data.bstr_val;
-                if ptr.is_null() {
-                    return Err(BatteryError::InvalidCapacity(
-                        "значение BSTR равно null".to_string(),
-                    ));
-                }
-                let len = SysStringLen(ptr) as usize;
-                let text = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
-                text.trim().parse::<u64>().map_err(|_| {
-                    BatteryError::InvalidCapacity(format!(
-                        "строка {text:?} не является целым числом"
-                    ))
-                })?
-            }
-            VT_EMPTY | VT_NULL => {
-                return Err(BatteryError::InvalidCapacity(
-                    "значение отсутствует (VT_EMPTY/VT_NULL)".to_string(),
-                ));
-            }
-            other => {
-                return Err(BatteryError::InvalidCapacity(format!(
-                    "неподдерживаемый тип VARIANT: {other}"
-                )));
-            }
-        }
-    };
+    let value = variant_to_u64(variant)?;
 
     if value == 0 {
         return Err(BatteryError::InvalidCapacity(
@@ -668,6 +726,120 @@ fn capacity_from_variant(variant: &Variant) -> Result<u32, BatteryError> {
     }
 
     Ok(value as u32)
+}
+
+fn variant_to_u64(variant: &Variant) -> Result<u64, BatteryError> {
+    unsafe {
+        match variant.vt {
+            VT_I2 => signed_to_u64(variant.data.i_val as i64),
+            VT_UI2 => Ok(variant.data.ui_val as u64),
+            VT_I4 | VT_INT => signed_to_u64(variant.data.l_val as i64),
+            VT_UI4 | VT_UINT => Ok(variant.data.ul_val as u64),
+            VT_I8 => signed_to_u64(variant.data.ll_val),
+            VT_UI8 => Ok(variant.data.ull_val),
+            VT_R4 => float_to_u64(variant.data.flt_val as f64),
+            VT_R8 => float_to_u64(variant.data.dbl_val),
+            VT_BSTR => {
+                let text = bstr_to_string(variant.data.bstr_val)?;
+                text.trim().parse::<u64>().map_err(|_| {
+                    BatteryError::InvalidCapacity(format!(
+                        "строка {text:?} не является целым числом"
+                    ))
+                })
+            }
+            VT_EMPTY | VT_NULL => Err(BatteryError::InvalidCapacity(
+                "значение отсутствует (VT_EMPTY/VT_NULL)".to_string(),
+            )),
+            other => Err(BatteryError::InvalidCapacity(format!(
+                "неподдерживаемый тип VARIANT: {other}"
+            ))),
+        }
+    }
+}
+
+fn variant_to_i64(variant: &Variant) -> Result<i64, BatteryError> {
+    unsafe {
+        match variant.vt {
+            VT_I2 => Ok(variant.data.i_val as i64),
+            VT_UI2 => Ok(variant.data.ui_val as i64),
+            VT_I4 | VT_INT => Ok(variant.data.l_val as i64),
+            VT_UI4 | VT_UINT => Ok(variant.data.ul_val as i64),
+            VT_I8 => Ok(variant.data.ll_val),
+            VT_UI8 => i64::try_from(variant.data.ull_val).map_err(|_| {
+                BatteryError::InvalidCapacity(format!(
+                    "значение {} выходит за диапазон int64",
+                    variant.data.ull_val
+                ))
+            }),
+            VT_R4 => float_to_i64(variant.data.flt_val as f64),
+            VT_R8 => float_to_i64(variant.data.dbl_val),
+            VT_BSTR => {
+                let text = bstr_to_string(variant.data.bstr_val)?;
+                text.trim().parse::<i64>().map_err(|_| {
+                    BatteryError::InvalidCapacity(format!(
+                        "строка {text:?} не является целым числом"
+                    ))
+                })
+            }
+            VT_EMPTY | VT_NULL => Err(BatteryError::InvalidCapacity(
+                "значение отсутствует (VT_EMPTY/VT_NULL)".to_string(),
+            )),
+            other => Err(BatteryError::InvalidCapacity(format!(
+                "неподдерживаемый тип VARIANT: {other}"
+            ))),
+        }
+    }
+}
+
+fn variant_to_bool(variant: &Variant) -> Result<bool, BatteryError> {
+    unsafe {
+        match variant.vt {
+            // VARIANT_BOOL uses -1 (0xFFFF) for true and 0 for false.
+            VT_BOOL | VT_I2 => Ok(variant.data.i_val != 0),
+            VT_UI2 => Ok(variant.data.ui_val != 0),
+            VT_I4 | VT_INT => Ok(variant.data.l_val != 0),
+            VT_UI4 | VT_UINT => Ok(variant.data.ul_val != 0),
+            VT_I8 => Ok(variant.data.ll_val != 0),
+            VT_UI8 => Ok(variant.data.ull_val != 0),
+            VT_EMPTY | VT_NULL => Err(BatteryError::InvalidCapacity(
+                "значение отсутствует (VT_EMPTY/VT_NULL)".to_string(),
+            )),
+            other => Err(BatteryError::InvalidCapacity(format!(
+                "неподдерживаемый тип VARIANT: {other}"
+            ))),
+        }
+    }
+}
+
+fn variant_to_string(variant: &Variant) -> Result<String, BatteryError> {
+    unsafe {
+        match variant.vt {
+            VT_BSTR => bstr_to_string(variant.data.bstr_val),
+            VT_EMPTY | VT_NULL => Err(BatteryError::InvalidCapacity(
+                "значение отсутствует (VT_EMPTY/VT_NULL)".to_string(),
+            )),
+            other => Err(BatteryError::InvalidCapacity(format!(
+                "неподдерживаемый тип VARIANT: {other}"
+            ))),
+        }
+    }
+}
+
+/// Copies a `BSTR` into an owned `String`.
+///
+/// # Safety
+///
+/// `ptr` must be null or a valid `BSTR` allocated by `SysAllocString`.
+unsafe fn bstr_to_string(ptr: *mut u16) -> Result<String, BatteryError> {
+    if ptr.is_null() {
+        return Err(BatteryError::InvalidCapacity(
+            "значение BSTR равно null".to_string(),
+        ));
+    }
+    let len = SysStringLen(ptr) as usize;
+    Ok(String::from_utf16_lossy(std::slice::from_raw_parts(
+        ptr, len,
+    )))
 }
 
 fn signed_to_u64(value: i64) -> Result<u64, BatteryError> {
@@ -702,6 +874,25 @@ fn float_to_u64(value: f64) -> Result<u64, BatteryError> {
         )));
     }
     Ok(value as u64)
+}
+
+fn float_to_i64(value: f64) -> Result<i64, BatteryError> {
+    if !value.is_finite() {
+        return Err(BatteryError::InvalidCapacity(
+            "значение не является конечным числом".to_string(),
+        ));
+    }
+    if value.fract() != 0.0 {
+        return Err(BatteryError::InvalidCapacity(format!(
+            "значение {value} не является целым числом"
+        )));
+    }
+    if value < i64::MIN as f64 || value > i64::MAX as f64 {
+        return Err(BatteryError::InvalidCapacity(format!(
+            "значение {value} выходит за диапазон int64"
+        )));
+    }
+    Ok(value as i64)
 }
 
 fn wide_null(value: &str) -> Vec<u16> {
@@ -819,5 +1010,50 @@ mod tests {
             capacity_from_variant(&value),
             Err(BatteryError::InvalidCapacity(_))
         ));
+    }
+
+    #[test]
+    fn reads_variant_bool() {
+        let truthy = variant(VT_BOOL, VariantData { i_val: -1 });
+        let falsy = variant(VT_BOOL, VariantData { i_val: 0 });
+        assert!(variant_to_bool(&truthy).unwrap());
+        assert!(!variant_to_bool(&falsy).unwrap());
+    }
+
+    #[test]
+    fn reads_signed_rate() {
+        let value = variant(VT_I4, VariantData { l_val: -717 });
+        assert_eq!(variant_to_i64(&value).unwrap(), -717);
+    }
+
+    #[test]
+    fn reads_unsigned_rate_as_i64() {
+        let value = variant(VT_UI4, VariantData { ul_val: 717 });
+        assert_eq!(variant_to_i64(&value).unwrap(), 717);
+    }
+
+    #[test]
+    fn rejects_negative_unsigned_rate() {
+        let value = variant(VT_I4, VariantData { l_val: -1 });
+        assert!(variant_to_u64(&value).is_err());
+    }
+
+    #[test]
+    fn reads_bstr_string() {
+        let bstr = Bstr::new("LION").unwrap();
+        let value = variant(VT_BSTR, VariantData { bstr_val: bstr.0 });
+        assert_eq!(variant_to_string(&value).unwrap(), "LION");
+    }
+
+    #[test]
+    fn rejects_null_bstr() {
+        let value = variant(VT_BSTR, VariantData { bstr_val: null_mut() });
+        assert!(variant_to_string(&value).is_err());
+    }
+
+    #[test]
+    fn rejects_non_string_variant_as_string() {
+        let value = variant(VT_UI4, VariantData { ul_val: 1 });
+        assert!(variant_to_string(&value).is_err());
     }
 }

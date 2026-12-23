@@ -1,10 +1,28 @@
 mod battery;
 mod error;
+mod render;
+mod report;
 
 use std::ffi::OsString;
 use std::io::{self, Write};
 
 use error::AppError;
+
+const HELP: &str = "\
+battery — время работы ноутбука от аккумулятора
+
+Использование:
+  battery.exe <divisor>          время работы при заданной мощности (мВт)
+  battery.exe --all [divisor]    полный отчёт о батарее
+  battery.exe --json [divisor]   полный отчёт в формате JSON
+  battery.exe --help             эта справка
+  battery.exe --version          версия программы
+
+Примеры:
+  battery.exe 20737
+  battery.exe --all
+  battery.exe --json 20737
+";
 
 fn main() {
     if let Err(error) = run() {
@@ -14,38 +32,106 @@ fn main() {
 }
 
 fn run() -> Result<(), AppError> {
-    let divisor = parse_divisor(std::env::args_os().skip(1))?;
-    let capacity = battery::read_full_charged_capacity()?;
-    let result = calculate(capacity, divisor)?;
-    write_result(result)
+    match parse_args(std::env::args_os().skip(1))? {
+        Command::Help => write_text(HELP),
+        Command::Version => write_text(&format!("battery {}\n", env!("CARGO_PKG_VERSION"))),
+        Command::Legacy(divisor) => {
+            let capacity = battery::read_full_charged_capacity()?;
+            let hours = calculate(capacity, divisor)?;
+            write_text(&format!("{}\n", render::format_duration(hours)))
+        }
+        Command::Report { json, divisor } => {
+            let wmi = battery::Wmi::connect()?;
+            let report = report::collect(&wmi)?;
+            let text = if json {
+                render::render_json(&report, divisor)
+            } else {
+                render::render_human(&report, divisor)
+            };
+            write_text(&text)
+        }
+    }
 }
 
-/// Parses exactly one positional argument and validates it as a finite,
-/// non-zero divisor.
-fn parse_divisor<I>(args: I) -> Result<f64, AppError>
+/// What the command line asked for.
+#[derive(Debug, PartialEq)]
+enum Command {
+    Help,
+    Version,
+    /// Legacy mode: divide the full charge capacity by a power draw.
+    Legacy(f64),
+    /// Full report, either human-readable or JSON.
+    Report { json: bool, divisor: Option<f64> },
+}
+
+/// Parses flags and the single optional positional argument.
+fn parse_args<I>(args: I) -> Result<Command, AppError>
 where
     I: IntoIterator<Item = OsString>,
 {
-    let mut args = args.into_iter();
-    let argument = match args.next() {
-        Some(argument) => argument,
-        None => {
-            return Err(AppError::Usage(
-                "не передан обязательный аргумент <divisor>".to_string(),
-            ));
-        }
-    };
+    let mut all = false;
+    let mut json = false;
+    let mut help = false;
+    let mut version = false;
+    let mut positional: Option<String> = None;
 
-    if args.next().is_some() {
+    for argument in args {
+        let text = argument.into_string().map_err(|_| {
+            AppError::InvalidArgument("аргумент не является корректной строкой UTF-8".to_string())
+        })?;
+
+        match text.as_str() {
+            "--all" => all = true,
+            "--json" => json = true,
+            "--help" | "-h" => help = true,
+            "--version" | "-V" => version = true,
+            other if other.starts_with("--") => {
+                return Err(AppError::Usage(format!(
+                    "неизвестный параметр {other:?}"
+                )));
+            }
+            other => {
+                if positional.is_some() {
+                    return Err(AppError::Usage(
+                        "передано больше одного аргумента; требуется ровно один".to_string(),
+                    ));
+                }
+                positional = Some(other.to_string());
+            }
+        }
+    }
+
+    if help {
+        return Ok(Command::Help);
+    }
+    if version {
+        return Ok(Command::Version);
+    }
+    if all && json {
         return Err(AppError::Usage(
-            "передано больше одного аргумента; требуется ровно один".to_string(),
+            "параметры --all и --json взаимоисключающие".to_string(),
         ));
     }
 
-    let text = argument.into_string().map_err(|_| {
-        AppError::InvalidArgument("аргумент не является корректной строкой UTF-8".to_string())
-    })?;
+    let divisor = match positional {
+        Some(text) => Some(parse_divisor(&text)?),
+        None => None,
+    };
 
+    if all || json {
+        return Ok(Command::Report { json, divisor });
+    }
+
+    match divisor {
+        Some(divisor) => Ok(Command::Legacy(divisor)),
+        None => Err(AppError::Usage(
+            "не передан обязательный аргумент <divisor>".to_string(),
+        )),
+    }
+}
+
+/// Validates the divisor as a finite, non-zero number.
+fn parse_divisor(text: &str) -> Result<f64, AppError> {
     let divisor: f64 = text.parse().map_err(|_| {
         AppError::InvalidArgument(format!("{text:?} не является числом с плавающей точкой"))
     })?;
@@ -86,37 +172,10 @@ fn calculate(capacity: u32, divisor: f64) -> Result<f64, AppError> {
     Ok(result)
 }
 
-/// Formats a duration in hours as `2.35 часов (2 ч 21 мин)`.
-///
-/// Hours are rounded to two decimal places first, then the displayed hours are
-/// converted to whole hours and minutes so both parts of the output agree.
-fn format_duration(hours: f64) -> String {
-    let rounded_hours = (hours * 100.0).round() / 100.0;
-    let rounded_hours = if rounded_hours == 0.0 {
-        0.0
-    } else {
-        rounded_hours
-    };
-
-    let total_minutes = (rounded_hours * 60.0).round() as i128;
-    let abs_minutes = total_minutes.abs();
-    let whole_hours = abs_minutes / 60;
-    let minutes = abs_minutes % 60;
-    let hour_sign = if rounded_hours < 0.0 && whole_hours != 0 {
-        "-"
-    } else {
-        ""
-    };
-
-    format!(
-        "{:.2} часов ({}{} ч {} мин)",
-        rounded_hours, hour_sign, whole_hours, minutes
-    )
-}
-
-fn write_result(hours: f64) -> Result<(), AppError> {
+fn write_text(text: &str) -> Result<(), AppError> {
     let mut stdout = io::stdout().lock();
-    writeln!(stdout, "{}", format_duration(hours))
+    stdout
+        .write_all(text.as_bytes())
         .map_err(|error| AppError::Output(error.to_string()))
 }
 
@@ -129,52 +188,119 @@ mod tests {
     }
 
     #[test]
-    fn divides_capacity_by_integer() {
-        assert_eq!(calculate(48_732, 1000.0).unwrap(), 48.732);
+    fn parses_legacy_divisor() {
+        assert_eq!(
+            parse_args(args(&["20737"])).unwrap(),
+            Command::Legacy(20_737.0)
+        );
     }
 
     #[test]
-    fn divides_capacity_by_fractional_number() {
-        assert_eq!(calculate(48_732, 1.5).unwrap(), 32_488.0);
+    fn parses_fractional_divisor() {
+        assert_eq!(parse_args(args(&["1.5"])).unwrap(), Command::Legacy(1.5));
     }
 
     #[test]
-    fn rejects_zero_divisor() {
+    fn parses_scientific_notation() {
+        assert_eq!(parse_args(args(&["1e3"])).unwrap(), Command::Legacy(1_000.0));
+    }
+
+    #[test]
+    fn parses_negative_divisor_as_positional() {
+        assert_eq!(parse_args(args(&["-1.5"])).unwrap(), Command::Legacy(-1.5));
+    }
+
+    #[test]
+    fn parses_all_mode() {
+        assert_eq!(
+            parse_args(args(&["--all"])).unwrap(),
+            Command::Report {
+                json: false,
+                divisor: None
+            }
+        );
+    }
+
+    #[test]
+    fn parses_json_mode_with_divisor() {
+        assert_eq!(
+            parse_args(args(&["--json", "20737"])).unwrap(),
+            Command::Report {
+                json: true,
+                divisor: Some(20_737.0)
+            }
+        );
+    }
+
+    #[test]
+    fn parses_flags_in_any_order() {
+        assert_eq!(
+            parse_args(args(&["20737", "--all"])).unwrap(),
+            Command::Report {
+                json: false,
+                divisor: Some(20_737.0)
+            }
+        );
+    }
+
+    #[test]
+    fn rejects_all_and_json_together() {
         assert!(matches!(
-            calculate(48_732, 0.0),
-            Err(AppError::DivisionByZero)
+            parse_args(args(&["--all", "--json"])),
+            Err(AppError::Usage(_))
         ));
     }
 
     #[test]
-    fn rejects_negative_zero_divisor() {
+    fn rejects_unknown_flag() {
         assert!(matches!(
-            parse_divisor(args(&["-0"])),
-            Err(AppError::DivisionByZero)
+            parse_args(args(&["--bogus"])),
+            Err(AppError::Usage(_))
+        ));
+    }
+
+    #[test]
+    fn parses_help_and_version() {
+        assert_eq!(parse_args(args(&["--help"])).unwrap(), Command::Help);
+        assert_eq!(parse_args(args(&["-h"])).unwrap(), Command::Help);
+        assert_eq!(parse_args(args(&["--version"])).unwrap(), Command::Version);
+        assert_eq!(parse_args(args(&["-V"])).unwrap(), Command::Version);
+    }
+
+    #[test]
+    fn rejects_missing_argument() {
+        assert!(matches!(parse_args(args(&[])), Err(AppError::Usage(_))));
+    }
+
+    #[test]
+    fn rejects_extra_arguments() {
+        assert!(matches!(
+            parse_args(args(&["1000", "2"])),
+            Err(AppError::Usage(_))
         ));
     }
 
     #[test]
     fn rejects_invalid_argument() {
         assert!(matches!(
-            parse_divisor(args(&["not-a-number"])),
+            parse_args(args(&["not-a-number"])),
             Err(AppError::InvalidArgument(_))
         ));
     }
 
     #[test]
-    fn rejects_missing_argument() {
+    fn rejects_zero_divisor() {
         assert!(matches!(
-            parse_divisor(Vec::<OsString>::new()),
-            Err(AppError::Usage(_))
+            parse_args(args(&["0"])),
+            Err(AppError::DivisionByZero)
         ));
-    }
-
-    #[test]
-    fn rejects_extra_arguments() {
         assert!(matches!(
-            parse_divisor(args(&["1000", "2"])),
-            Err(AppError::Usage(_))
+            parse_args(args(&["-0"])),
+            Err(AppError::DivisionByZero)
+        ));
+        assert!(matches!(
+            parse_args(args(&["--json", "0"])),
+            Err(AppError::DivisionByZero)
         ));
     }
 
@@ -183,12 +309,22 @@ mod tests {
         for value in ["NaN", "nan", "inf", "Infinity", "-inf", "1e9999"] {
             assert!(
                 matches!(
-                    parse_divisor(args(&[value])),
+                    parse_args(args(&[value])),
                     Err(AppError::InvalidArgument(_))
                 ),
                 "value {value:?} should be rejected"
             );
         }
+    }
+
+    #[test]
+    fn divides_capacity_by_integer() {
+        assert_eq!(calculate(48_732, 1000.0).unwrap(), 48.732);
+    }
+
+    #[test]
+    fn divides_capacity_by_fractional_number() {
+        assert_eq!(calculate(48_732, 1.5).unwrap(), 32_488.0);
     }
 
     #[test]
@@ -205,62 +341,5 @@ mod tests {
             calculate(1, f64::from_bits(1)),
             Err(AppError::Calculation(_))
         ));
-    }
-
-    #[test]
-    fn accepts_fractional_argument() {
-        assert_eq!(parse_divisor(args(&["1.5"])).unwrap(), 1.5);
-    }
-
-    #[test]
-    fn accepts_scientific_notation() {
-        assert_eq!(parse_divisor(args(&["1e3"])).unwrap(), 1000.0);
-    }
-
-    #[test]
-    fn formats_hours_and_minutes() {
-        assert_eq!(format_duration(2.35), "2.35 часов (2 ч 21 мин)");
-        assert_eq!(format_duration(2.0), "2.00 часов (2 ч 0 мин)");
-        assert_eq!(format_duration(0.5), "0.50 часов (0 ч 30 мин)");
-        assert_eq!(format_duration(48.732), "48.73 часов (48 ч 44 мин)");
-    }
-
-    #[test]
-    fn rounds_hours_before_calculating_minutes() {
-        assert_eq!(format_duration(2.354), "2.35 часов (2 ч 21 мин)");
-        assert_eq!(format_duration(2.356), "2.36 часов (2 ч 22 мин)");
-        assert_eq!(format_duration(2.999), "3.00 часов (3 ч 0 мин)");
-    }
-
-    #[test]
-    fn formats_negative_duration() {
-        assert_eq!(format_duration(-2.35), "-2.35 часов (-2 ч 21 мин)");
-        assert_eq!(format_duration(-0.5), "-0.50 часов (0 ч 30 мин)");
-    }
-
-    #[test]
-    fn formats_zero_duration() {
-        assert_eq!(format_duration(0.0), "0.00 часов (0 ч 0 мин)");
-        assert_eq!(format_duration(-0.0), "0.00 часов (0 ч 0 мин)");
-    }
-
-    #[test]
-    fn formats_with_dot_decimal_separator() {
-        let formatted = format_duration(1.25);
-        assert_eq!(formatted, "1.25 часов (1 ч 15 мин)");
-        assert!(!formatted.contains(','));
-    }
-
-    #[test]
-    fn formats_small_value_without_exponent() {
-        assert_eq!(format_duration(0.000_000_1), "0.00 часов (0 ч 0 мин)");
-    }
-
-    #[test]
-    fn formats_large_value_without_exponent() {
-        assert_eq!(
-            format_duration(1e20),
-            "100000000000000000000.00 часов (100000000000000000000 ч 0 мин)"
-        );
     }
 }

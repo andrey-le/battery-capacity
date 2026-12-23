@@ -1,8 +1,8 @@
 [package]
 name = "battery-capacity"
-version = "1.0.1"
+version = "1.1.0"
 edition = "2021"
-description = "Reads the battery full charge capacity via WMI and divides it by a CLI divisor"
+description = "Reads battery parameters via WMI: runtime from a power draw, or a full report"
 license = "MIT"
 
 [[bin]]

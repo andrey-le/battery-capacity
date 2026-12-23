@@ -1,30 +1,29 @@
 # battery-capacity
 
-Небольшая консольная утилита для Windows, которая читает фактическую полную
-ёмкость аккумулятора ноутбука (`FullChargedCapacity`) через WMI, делит её на
-число, переданное в командной строке, и выводит время работы в часах и минутах.
+Небольшая консольная утилита для Windows, которая читает параметры
+аккумулятора ноутбука через WMI. Умеет две вещи:
+
+- **время работы** при заданной мощности: `battery.exe <divisor>`;
+- **полный отчёт** обо всех доступных параметрах батареи: `battery.exe --all`
+  или `battery.exe --json`.
 
 ## Назначение
 
-Программа получает значение `FullChargedCapacity` из WMI-класса
-`BatteryFullChargedCapacity` (пространство имён `root\WMI`), делит его на
-заданный делитель и выводит результат в stdout в формате:
+Данные берутся из пространства имён `root\WMI` напрямую через COM, без
+PowerShell, `wmic.exe` и сторонних процессов. Используются пять классов
+ACPI-драйвера батареи:
 
-```text
-2.35 часов (2 ч 21 мин)
-```
+| Класс | Что даёт |
+|---|---|
+| `BatteryFullChargedCapacity` | `FullChargedCapacity` — фактическая полная ёмкость |
+| `BatteryStaticData` | `DesignedCapacity`, `Chemistry`, `ManufactureDate`, `SerialNumber`, `ManufactureName`, `DeviceName`, `Technology`, `Capabilities` |
+| `BatteryStatus` | `RemainingCapacity`, `Voltage`, `ChargeRate`, `DischargeRate`, `PowerOnline`, `Charging`, `Discharging`, `Critical` |
+| `BatteryCycleCount` | `CycleCount` |
+| `BatteryRuntime` | `EstimatedRuntime` |
 
-Используется именно `FullChargedCapacity` — фактическая полная ёмкость, а не
-`DesignCapacity` (проектная ёмкость) и не `RemainingCapacity` (текущий заряд).
-
-Исходное значение `FullChargedCapacity` обычно выражается в **mWh**
-(милливатт-часах). Если делитель — потребляемая мощность в мВт, результат
-представляет собой время работы в часах. Например, для ёмкости 48 732 mWh и
-потребления 20 737 mW:
-
-```text
-48 732 mWh / 20 737 mW ≈ 2.35 ч = 2 ч 21 мин
-```
+Из них вычисляются производные показатели: износ, процент заряда, ток,
+ёмкость в мА·ч, время до полного заряда и время работы по текущей мощности
+разряда.
 
 ## Требования
 
@@ -71,32 +70,134 @@ dumpbin /dependents target\release\battery.exe
 ## Использование
 
 ```text
-battery.exe <divisor>
+battery.exe <divisor>          время работы при заданной мощности (мВт)
+battery.exe --all [divisor]    полный отчёт о батарее
+battery.exe --json [divisor]   полный отчёт в формате JSON
+battery.exe --help             справка
+battery.exe --version          версия программы
 ```
 
-Примеры:
+### Режим времени работы
+
+Делитель — потребляемая мощность в мВт. Результат — время работы в часах:
 
 ```powershell
 battery.exe 20737
-battery.exe 1000
-battery.exe 1.5
 ```
-
-Пример вывода при ёмкости 48 732 mWh и делителе 20 737:
 
 ```text
 2.35 часов (2 ч 21 мин)
 ```
 
-В stdout выводится человекочитаемая длительность:
-
-- десятичные часы с двумя знаками после запятой;
-- в скобках — целые часы и минуты;
-- минуты округляются до ближайшей минуты;
-- точка используется как десятичный разделитель.
+Формула: `FullChargedCapacity (mWh) / divisor (mW) = часы работы`.
 
 Если делитель не является потребляемой мощностью в мВт, число всё равно
 форматируется как часы, но физический смысл результата зависит от делителя.
+
+### Полный отчёт
+
+```powershell
+battery.exe --all
+```
+
+```text
+Аккумулятор: ACPI\PNP0C0A\0_0
+Полная ёмкость: 48732 mWh
+Проектная ёмкость: 57000 mWh
+Износ: 85.5 %
+Текущий заряд: 30120 mWh (61.8 %)
+Напряжение: 12400 mV
+Мощность разряда: 12500 mW
+Мощность заряда: 0 mW
+Ток: 1008.1 mA
+Ёмкость: 2429.0 mAh
+Питание: батарея
+Заряд: нет
+Разряд: идёт
+Критично: нет
+Циклы: 120
+Оценка драйвера: 2.41 часов (2 ч 25 мин)
+До полного заряда: —
+Время по разряду: 2.41 часов (2 ч 25 мин)
+Химия: LION
+Дата выпуска: 2021-03-01
+Серийный номер: 1234
+Производитель: SDI
+Модель: DELL
+Время при 20737 mW: 2.35 часов (2 ч 21 мин)
+```
+
+Недоступные поля печатаются как `—`. Если передан делитель, добавляется
+последняя строка с временем работы при этой мощности.
+
+### JSON
+
+```powershell
+battery.exe --json 20737
+```
+
+```json
+{
+  "instance_name": "ACPI\\PNP0C0A\\0_0",
+  "full_charged_capacity_mwh": 48732,
+  "designed_capacity_mwh": 57000,
+  "wear_percent": 85.5,
+  "remaining_capacity_mwh": 30120,
+  "charge_percent": 61.8,
+  "voltage_mv": 12400,
+  "charge_rate_mw": 0,
+  "discharge_rate_mw": 12500,
+  "current_ma": 1008.1,
+  "capacity_mah": 2429.0,
+  "power_online": false,
+  "charging": false,
+  "discharging": true,
+  "critical": false,
+  "cycle_count": 120,
+  "estimated_runtime_s": 8670,
+  "chemistry": "LION",
+  "chemistry_raw": 1313818956,
+  "manufacture_date": "2021-03-01",
+  "serial_number": "1234",
+  "manufacture_name": "SDI",
+  "device_name": "DELL",
+  "technology": 0,
+  "capabilities": 0,
+  "capacity_relative": false,
+  "divisor": 20737,
+  "runtime_hours": 2.35,
+  "time_to_full_hours": null,
+  "runtime_from_rate_hours": 2.41
+}
+```
+
+Набор ключей фиксирован: отсутствующее значение — `null`, а не пропущенный
+ключ. `divisor` и `runtime_hours` равны `null`, если делитель не передан.
+
+| Ключ | Единицы | Источник |
+|---|---|---|
+| `instance_name` | — | `InstanceName` |
+| `full_charged_capacity_mwh` | мВт·ч | `BatteryFullChargedCapacity` |
+| `designed_capacity_mwh` | мВт·ч | `BatteryStaticData.DesignedCapacity` |
+| `wear_percent` | % | `full / designed × 100` |
+| `remaining_capacity_mwh` | мВт·ч | `BatteryStatus.RemainingCapacity` |
+| `charge_percent` | % | `remaining / full × 100` |
+| `voltage_mv` | мВ | `BatteryStatus.Voltage` |
+| `charge_rate_mw` / `discharge_rate_mw` | мВт | `BatteryStatus` |
+| `current_ma` | мА | `rate / voltage × 1000` |
+| `capacity_mah` | мА·ч | `remaining / voltage × 1000` |
+| `power_online`, `charging`, `discharging`, `critical` | bool | `BatteryStatus` |
+| `cycle_count` | циклы | `BatteryCycleCount` |
+| `estimated_runtime_s` | с | `BatteryRuntime` |
+| `chemistry` | строка | `Chemistry`, декодированный код |
+| `chemistry_raw` | uint32 | `Chemistry` как есть |
+| `manufacture_date`, `serial_number`, `manufacture_name`, `device_name` | строки | `BatteryStaticData` |
+| `technology`, `capabilities` | uint32 | `BatteryStaticData` |
+| `capacity_relative` | bool | флаг `BATTERY_CAPACITY_RELATIVE` |
+| `divisor` | — | аргумент командной строки |
+| `runtime_hours` | ч | `full / divisor` |
+| `time_to_full_hours` | ч | `(full − remaining) / charge_rate` |
+| `runtime_from_rate_hours` | ч | `remaining / discharge_rate` |
 
 ## Обработка ошибок
 
@@ -107,6 +208,8 @@ battery.exe 1.5
 |---|---:|---|
 | Аргумент не передан | 2 | Ошибка использования |
 | Передано несколько аргументов | 2 | Ошибка использования |
+| Неизвестный параметр | 2 | Ошибка использования |
+| `--all` и `--json` одновременно | 2 | Ошибка использования |
 | Аргумент не является числом | 3 | Ошибка аргумента |
 | Аргумент равен NaN или Infinity | 3 | Ошибка аргумента |
 | Делитель равен нулю | 4 | Ошибка деления |
@@ -116,12 +219,20 @@ battery.exe 1.5
 | Результат деления не является конечным числом | 8 | Ошибка вычисления |
 | Не удалось записать результат в stdout | 9 | Ошибка вывода |
 
+В режимах `--all` и `--json` отсутствие отдельного поля не является ошибкой:
+оно выводится как `—` или `null`. Ошибкой считается только отсутствие самой
+батареи (exit 5) или сбой WMI (exit 6).
+
 Примеры:
 
 ```text
 > battery.exe
 battery: ошибка использования: не передан обязательный аргумент <divisor>
-Использование: battery.exe <divisor>
+Использование:
+  battery.exe <divisor>
+  battery.exe --all [divisor]
+  battery.exe --json [divisor]
+  battery.exe --help
 
 > battery.exe 0
 battery: ошибка деления: делитель не должен быть равен нулю
@@ -140,20 +251,24 @@ FFI, поэтому сборка не требует загрузки завис
 1. `CoInitializeEx` инициализирует COM.
 2. `CoCreateInstance(CLSID_WbemLocator)` создаёт `IWbemLocator`.
 3. `IWbemLocator::ConnectServer` подключается к пространству имён `ROOT\WMI`.
-4. `IWbemServices::ExecQuery` выполняет запрос:
+4. `IWbemServices::ExecQuery` выполняет запросы вида:
 
    ```sql
-   SELECT FullChargedCapacity FROM BatteryFullChargedCapacity
+   SELECT FullChargedCapacity, InstanceName FROM BatteryFullChargedCapacity
+   SELECT RemainingCapacity, Voltage, ... FROM BatteryStatus
+   SELECT DesignedCapacity, Chemistry, ... FROM BatteryStaticData
+   SELECT CycleCount FROM BatteryCycleCount
+   SELECT EstimatedRuntime FROM BatteryRuntime
    ```
 
-5. `IEnumWbemClassObject::Next` получает первый экземпляр класса.
-6. `IWbemClassObject::Get` читает свойство `FullChargedCapacity`.
-7. Значение приводится к `u32`, проверяется на ноль и диапазон, затем делится
-   на аргумент в `f64` и форматируется как `X.XX часов (H ч M мин)`.
-
-Если в системе несколько аккумуляторов, используется первый экземпляр
-`BatteryFullChargedCapacity`. Для типичного ноутбука с одной батареей это
-однозначно.
+5. `IEnumWbemClassObject::Next` перебирает экземпляры; отсутствующий класс
+   (например, `BatteryCycleCount` на старом драйвере) даёт пустой список, а не
+   ошибку.
+6. `IWbemClassObject::Get` читает свойства; `VARIANT` приводится к `u32`,
+   `i64`, `bool` или строке в зависимости от типа.
+7. Экземпляры соседних классов сопоставляются с основной батареей по
+   `InstanceName`, чтобы при нескольких аккумуляторах не смешать данные.
+8. Результат либо делится на аргумент, либо рендерится в текст или JSON.
 
 ## Тесты
 
@@ -163,39 +278,36 @@ cargo test
 
 Тесты покрывают:
 
-- деление на целое число;
-- деление на дробное число;
-- деление на ноль и `-0`;
-- отсутствующий, лишний и некорректный аргумент;
-- `NaN` и `Infinity`;
-- нулевую, отрицательную, дробную и выходящую за `u32` ёмкость;
-- отсутствующее свойство и неподдерживаемый тип `VARIANT`;
-- форматирование часов и минут: `2.35` → `2 ч 21 мин`, округление часов,
-  переход через час, отрицательные и нулевые значения.
+- разбор аргументов: делитель, `--all`, `--json`, `--help`, `--version`,
+  неизвестные флаги, лишние аргументы, `NaN`/`Infinity`, ноль и `-0`;
+- деление на целое и дробное число, нулевую ёмкость, неконечный результат;
+- декодирование `VARIANT`: целые со знаком и без, `VT_BOOL`, `BSTR`,
+  отсутствующие и неподдерживаемые типы;
+- производные метрики: износ, процент заряда, ток, мА·ч, время до полного
+  заряда, время по разряду, флаг относительной ёмкости, декодирование
+  `Chemistry`;
+- форматирование часов и минут, включая округление и отрицательные значения;
+- рендеринг отчёта: наличие строк, прочерки для отсутствующих полей,
+  предупреждение о `BATTERY_CAPACITY_RELATIVE`;
+- JSON: фиксированный набор ключей, `null` для отсутствующих значений,
+  экранирование `\` и управляющих символов.
 
 ## Ручная проверка на ноутбуке
 
 1. Соберите `battery.exe`.
-2. Получите исходную ёмкость через WMI (только для сравнения):
+2. Сравните отчёт с WMI и с отчётом Windows:
 
    ```powershell
-   Get-CimInstance -Namespace root\WMI -ClassName BatteryFullChargedCapacity |
-       Select-Object -ExpandProperty FullChargedCapacity
-   ```
-
-3. Сравните число с показателем **Full Charge Capacity** из отчёта Windows:
-
-   ```powershell
+   Get-CimInstance -Namespace root\WMI -ClassName BatteryFullChargedCapacity
+   Get-CimInstance -Namespace root\WMI -ClassName BatteryStaticData
+   Get-CimInstance -Namespace root\WMI -ClassName BatteryStatus
    powercfg /batteryreport /output battery-report.html
    ```
 
    На некоторых системах для `powercfg /batteryreport` требуются права
    администратора.
 
-   Откройте `battery-report.html` и найдите раздел с батареей. Значение
-   `Full Charge Capacity` указывается в mWh.
-
-4. Проверьте расчёт времени работы. Например, для ёмкости 48 732 mWh и
+3. Проверьте расчёт времени работы. Например, для ёмкости 48 732 mWh и
    делителя 20 737 (потребление в мВт):
 
    ```powershell
@@ -208,7 +320,8 @@ cargo test
    2.35 часов (2 ч 21 мин)
    ```
 
-   Формула: `FullChargedCapacity (mWh) / divisor (mW) = часы работы`.
+4. Сверьте `wear_percent` с `Full Charge Capacity / Design Capacity` из
+   `battery-report.html`.
 
 ## Структура проекта
 
@@ -220,7 +333,9 @@ battery-capacity/
 ├── README.md
 └── src/
     ├── main.rs          # аргументы, вычисление, вывод
-    ├── battery.rs       # COM/WMI и чтение FullChargedCapacity
+    ├── battery.rs       # COM/WMI: подключение, запросы, чтение VARIANT
+    ├── report.rs        # сбор параметров и производные метрики
+    ├── render.rs        # текстовый отчёт и JSON
     └── error.rs         # типы ошибок и exit codes
 ```
 
@@ -230,9 +345,21 @@ battery-capacity/
 - Доступ к пространству имён `root\WMI` может быть ограничен групповой
   политикой или правами пользователя; в этом случае программа сообщит об
   ошибке WMI.
-- Значение `FullChargedCapacity`, равное `0`, считается некорректным: некоторые
+- Набор классов и свойств зависит от ACPI-драйвера и прошивки батареи.
+  `BatteryCycleCount` и `BatteryRuntime` есть не на всех машинах.
+- Единицы измерения задаёт драйвер. Если в `Capabilities` выставлен флаг
+  `BATTERY_CAPACITY_RELATIVE` (`0x80000000`), ёмкость относительная, а не в
+  мВт·ч; отчёт выводит предупреждение, а `capacity_relative` в JSON равен
+  `true`.
+- Значение `FullChargedCapacity`, равное `0`, считается отсутствующим: некоторые
   драйверы возвращают `0`, если батарея не отдаёт данные.
-- Утилита не заменяет отсутствующее значение на `DesignCapacity` или
-  `RemainingCapacity`.
+- `EstimatedRuntime`, равный `0` или `0xFFFFFFFF`, означает «оценки нет» и
+  выводится как `—`/`null`.
+- `Chemistry` — упакованный четырёхсимвольный код (little-endian): `LION`,
+  `NIMH` и т.п. Если код непечатаемый, выводится только `chemistry_raw`.
+- `ManufactureDate` некоторые производители маскируют звёздочками.
+- При нескольких аккумуляторах отчёт строится по первому экземпляру
+  `BatteryFullChargedCapacity`; остальные классы сопоставляются с ним по
+  `InstanceName`.
 - Вывод человекочитаемый (`2.35 часов (2 ч 21 мин)`), а не машинное число.
-  Для скриптов используйте WMI-запрос напрямую.
+  Для скриптов используйте `--json` или WMI-запрос напрямую.
