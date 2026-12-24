@@ -35,6 +35,9 @@ const STATUS_PROPERTIES: &[&str] = &[
 
 const CSV_HEADER: &str = "timestamp,voltage_mv,current_ma,power_mw\r\n";
 
+/// Placeholder for a value the driver did not provide.
+const DASH: &str = "—";
+
 /// Win32 `SYSTEMTIME`.
 #[repr(C)]
 #[derive(Debug, Default, Clone, Copy)]
@@ -129,6 +132,10 @@ where
         ),
         None => println!("Мониторинг: {} (до Ctrl-C)", path.display()),
     }
+    println!(
+        "{:<19}  {:>10}  {:>10}  {:>9}",
+        "Время", "Напряжение", "Ток", "Мощность"
+    );
     let _ = std::io::stdout().flush();
 
     let limit = seconds.map(Duration::from_secs);
@@ -152,6 +159,8 @@ where
             .write_all(format_row(&timestamp, &sample).as_bytes())
             .map_err(write_error)?;
         writer.flush().map_err(write_error)?;
+        println!("{}", format_console_row(&timestamp, &sample));
+        let _ = std::io::stdout().flush();
         rows += 1;
 
         next += SAMPLE_INTERVAL;
@@ -253,6 +262,21 @@ fn format_row(timestamp: &str, sample: &Sample) -> String {
         .map_or_else(String::new, |value| value.to_string());
 
     format!("{timestamp},{voltage},{current},{power}\r\n")
+}
+
+/// Formats one measurement for the console, aligned with the header.
+fn format_console_row(timestamp: &str, sample: &Sample) -> String {
+    let voltage = sample
+        .voltage_mv
+        .map_or_else(|| DASH.to_string(), |value| format!("{value} mV"));
+    let current = sample
+        .current_ma
+        .map_or_else(|| DASH.to_string(), |value| format!("{value:.1} mA"));
+    let power = sample
+        .power_mw
+        .map_or_else(|| DASH.to_string(), |value| format!("{value} mW"));
+
+    format!("{timestamp:<19}  {voltage:>10}  {current:>10}  {power:>9}")
 }
 
 fn local_time() -> WinSystemTime {
@@ -357,6 +381,25 @@ mod tests {
             format_row("2026-12-24 12:00:00", &Sample::default()),
             "2026-12-24 12:00:00,,,\r\n"
         );
+    }
+
+    #[test]
+    fn formats_console_row() {
+        let sample = Sample {
+            voltage_mv: Some(12_400),
+            current_ma: Some(1_008.06),
+            power_mw: Some(12_500),
+        };
+        assert_eq!(
+            format_console_row("2026-12-24 12:00:00", &sample),
+            "2026-12-24 12:00:00    12400 mV   1008.1 mA   12500 mW"
+        );
+    }
+
+    #[test]
+    fn console_row_marks_missing_values() {
+        let row = format_console_row("2026-12-24 12:00:00", &Sample::default());
+        assert_eq!(row.matches('—').count(), 3);
     }
 
     #[test]

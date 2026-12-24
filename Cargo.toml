@@ -1,6 +1,6 @@
 [package]
 name = "battery-capacity"
-version = "1.2.0"
+version = "1.3.0"
 edition = "2021"
 description = "Reads battery parameters via WMI: runtime, full report, or CSV monitoring"
 license = "MIT"

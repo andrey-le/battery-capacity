@@ -16,7 +16,7 @@ battery — время работы ноутбука от аккумулятор
   battery.exe <divisor>              время работы при заданной мощности (мВт)
   battery.exe --all [divisor]        полный отчёт о батарее
   battery.exe --json [divisor]       полный отчёт в формате JSON
-  battery.exe --monitor <секунд>     отчёт и запись CSV раз в секунду
+  battery.exe --monitor [секунд]     отчёт, экран и CSV раз в секунду
   battery.exe --help                 эта справка
   battery.exe --version              версия программы
 
@@ -115,11 +115,14 @@ where
             "--help" | "-h" => help = true,
             "--version" | "-V" => version = true,
             "--monitor" => {
-                index += 1;
-                let value = values.get(index).ok_or_else(|| {
-                    AppError::Usage("параметр --monitor требует число секунд".to_string())
-                })?;
-                monitor = Some(parse_seconds(value)?);
+                let seconds = match values.get(index + 1) {
+                    Some(value) if !value.starts_with("--") => {
+                        index += 1;
+                        parse_seconds(value)?
+                    }
+                    _ => None,
+                };
+                monitor = Some(seconds);
             }
             other if other.starts_with("--") => {
                 return Err(AppError::Usage(format!(
@@ -319,19 +322,19 @@ mod tests {
     }
 
     #[test]
-    fn parses_monitor_without_limit() {
+    fn parses_monitor_without_value_as_unlimited() {
         assert_eq!(
-            parse_args(args(&["--monitor", "0"])).unwrap(),
+            parse_args(args(&["--monitor"])).unwrap(),
             Command::Monitor { seconds: None }
         );
     }
 
     #[test]
-    fn rejects_monitor_without_value() {
-        assert!(matches!(
-            parse_args(args(&["--monitor"])),
-            Err(AppError::Usage(_))
-        ));
+    fn parses_monitor_zero_as_unlimited() {
+        assert_eq!(
+            parse_args(args(&["--monitor", "0"])).unwrap(),
+            Command::Monitor { seconds: None }
+        );
     }
 
     #[test]
@@ -354,6 +357,10 @@ mod tests {
         ));
         assert!(matches!(
             parse_args(args(&["--json", "--monitor", "60"])),
+            Err(AppError::Usage(_))
+        ));
+        assert!(matches!(
+            parse_args(args(&["--monitor", "--all"])),
             Err(AppError::Usage(_))
         ));
     }
