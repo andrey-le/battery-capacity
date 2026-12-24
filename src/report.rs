@@ -7,7 +7,7 @@
 //! and derives the metrics that users actually care about (wear, charge level,
 //! current, capacity in mAh, time to full charge).
 
-use crate::battery::{BatteryError, Instance, Wmi};
+use crate::battery::{BatteryError, Instance, Wmi, UNKNOWN_RATE, UNKNOWN_VALUE};
 
 /// `BATTERY_CAPACITY_RELATIVE` flag from `BATTERY_INFORMATION.Capabilities`.
 ///
@@ -66,8 +66,12 @@ pub struct BatteryReport {
 impl BatteryReport {
     /// Full charge capacity as a percentage of the design capacity.
     pub fn wear_percent(&self) -> Option<f64> {
-        let full = self.full_charged_capacity? as f64;
-        let design = self.designed_capacity? as f64;
+        let full = self
+            .full_charged_capacity
+            .filter(|value| *value != UNKNOWN_VALUE)? as f64;
+        let design = self
+            .designed_capacity
+            .filter(|value| *value != UNKNOWN_VALUE)? as f64;
         if design <= 0.0 {
             return None;
         }
@@ -76,8 +80,12 @@ impl BatteryReport {
 
     /// Current charge as a percentage of the full charge capacity.
     pub fn charge_percent(&self) -> Option<f64> {
-        let remaining = self.remaining_capacity? as f64;
-        let full = self.full_charged_capacity? as f64;
+        let remaining = self
+            .remaining_capacity
+            .filter(|value| *value != UNKNOWN_VALUE)? as f64;
+        let full = self
+            .full_charged_capacity
+            .filter(|value| *value != UNKNOWN_VALUE)? as f64;
         if full <= 0.0 {
             return None;
         }
@@ -86,17 +94,20 @@ impl BatteryReport {
 
     /// The rate that describes what the battery is doing right now, in mW.
     pub fn active_rate_mw(&self) -> Option<i64> {
-        match (self.discharging, self.charging) {
+        let rate = match (self.discharging, self.charging) {
             (Some(true), _) => self.discharge_rate_mw,
             (_, Some(true)) => self.charge_rate_mw,
             _ => self.discharge_rate_mw.or(self.charge_rate_mw),
-        }
+        };
+        rate.filter(|rate| *rate != UNKNOWN_RATE)
     }
 
     /// Current flowing in or out of the battery, mA.
     pub fn current_ma(&self) -> Option<f64> {
         let rate = self.active_rate_mw()? as f64;
-        let voltage = self.voltage_mv? as f64;
+        let voltage = self
+            .voltage_mv
+            .filter(|value| *value != UNKNOWN_VALUE)? as f64;
         if voltage <= 0.0 {
             return None;
         }
@@ -105,8 +116,12 @@ impl BatteryReport {
 
     /// Remaining charge expressed in mAh.
     pub fn capacity_mah(&self) -> Option<f64> {
-        let remaining = self.remaining_capacity? as f64;
-        let voltage = self.voltage_mv? as f64;
+        let remaining = self
+            .remaining_capacity
+            .filter(|value| *value != UNKNOWN_VALUE)? as f64;
+        let voltage = self
+            .voltage_mv
+            .filter(|value| *value != UNKNOWN_VALUE)? as f64;
         if voltage <= 0.0 {
             return None;
         }
@@ -115,9 +130,15 @@ impl BatteryReport {
 
     /// Time until the battery is fully charged, hours.
     pub fn time_to_full_hours(&self) -> Option<f64> {
-        let full = self.full_charged_capacity? as f64;
-        let remaining = self.remaining_capacity? as f64;
-        let rate = self.charge_rate_mw? as f64;
+        let full = self
+            .full_charged_capacity
+            .filter(|value| *value != UNKNOWN_VALUE)? as f64;
+        let remaining = self
+            .remaining_capacity
+            .filter(|value| *value != UNKNOWN_VALUE)? as f64;
+        let rate = self
+            .charge_rate_mw
+            .filter(|rate| *rate != UNKNOWN_RATE)? as f64;
         if rate <= 0.0 || full <= remaining {
             return None;
         }
@@ -126,8 +147,12 @@ impl BatteryReport {
 
     /// Time until the battery is empty at the current discharge rate, hours.
     pub fn runtime_hours(&self) -> Option<f64> {
-        let remaining = self.remaining_capacity? as f64;
-        let rate = self.discharge_rate_mw? as f64;
+        let remaining = self
+            .remaining_capacity
+            .filter(|value| *value != UNKNOWN_VALUE)? as f64;
+        let rate = self
+            .discharge_rate_mw
+            .filter(|rate| *rate != UNKNOWN_RATE)? as f64;
         if rate <= 0.0 {
             return None;
         }
@@ -173,7 +198,9 @@ pub fn collect(wmi: &Wmi) -> Result<BatteryReport, BatteryError> {
         instance_name: instance_name.clone(),
         // A zero capacity means "no data" on many drivers, so treat it as
         // missing instead of reporting a 0 % battery.
-        full_charged_capacity: primary.u32("FullChargedCapacity").filter(|value| *value != 0),
+        full_charged_capacity: primary
+            .capacity("FullChargedCapacity")
+            .filter(|value| *value != 0),
         ..BatteryReport::default()
     };
 
@@ -195,10 +222,10 @@ pub fn collect(wmi: &Wmi) -> Result<BatteryReport, BatteryError> {
         instance_name.as_deref(),
     );
     if let Some(status) = status {
-        report.remaining_capacity = status.u32("RemainingCapacity");
-        report.voltage_mv = status.u32("Voltage").filter(|value| *value != 0);
-        report.charge_rate_mw = status.i64("ChargeRate");
-        report.discharge_rate_mw = status.i64("DischargeRate");
+        report.remaining_capacity = status.capacity("RemainingCapacity");
+        report.voltage_mv = status.capacity("Voltage").filter(|value| *value != 0);
+        report.charge_rate_mw = status.rate("ChargeRate");
+        report.discharge_rate_mw = status.rate("DischargeRate");
         report.power_online = status.bool("PowerOnline");
         report.charging = status.bool("Charging");
         report.discharging = status.bool("Discharging");
@@ -224,7 +251,7 @@ pub fn collect(wmi: &Wmi) -> Result<BatteryReport, BatteryError> {
     );
     if let Some(static_data) = static_data {
         report.designed_capacity = static_data
-            .u32("DesignedCapacity")
+            .capacity("DesignedCapacity")
             .filter(|value| *value != 0);
         report.chemistry = static_data.u32("Chemistry");
         report.manufacture_date = static_data.string("ManufactureDate");
@@ -250,8 +277,8 @@ pub fn collect(wmi: &Wmi) -> Result<BatteryReport, BatteryError> {
     if let Some(runtime) = runtime {
         // 0 and 0xFFFFFFFF both mean "no estimate available".
         report.estimated_runtime_s = runtime
-            .u32("EstimatedRuntime")
-            .filter(|seconds| *seconds != 0 && *seconds != u32::MAX);
+            .capacity("EstimatedRuntime")
+            .filter(|seconds| *seconds != 0);
     }
 
     Ok(report)
@@ -427,5 +454,40 @@ mod tests {
         assert!(empty.runtime_hours().is_none());
         assert!(empty.chemistry_name().is_none());
         assert!(!empty.capacity_relative());
+    }
+
+    #[test]
+    fn ignores_unknown_rate_sentinel() {
+        let mut report = report();
+        report.discharge_rate_mw = Some(UNKNOWN_RATE);
+        assert_eq!(report.active_rate_mw(), None);
+        assert!(report.current_ma().is_none());
+        assert!(report.runtime_hours().is_none());
+    }
+
+    #[test]
+    fn ignores_unknown_charge_rate_sentinel() {
+        let mut report = report();
+        report.charging = Some(true);
+        report.discharging = Some(false);
+        report.charge_rate_mw = Some(UNKNOWN_RATE);
+        assert_eq!(report.active_rate_mw(), None);
+        assert!(report.time_to_full_hours().is_none());
+    }
+
+    #[test]
+    fn ignores_unknown_capacity_sentinel() {
+        let mut report = report();
+        report.full_charged_capacity = Some(UNKNOWN_VALUE);
+        assert!(report.wear_percent().is_none());
+        assert!(report.charge_percent().is_none());
+    }
+
+    #[test]
+    fn ignores_unknown_voltage_sentinel() {
+        let mut report = report();
+        report.voltage_mv = Some(UNKNOWN_VALUE);
+        assert!(report.current_ma().is_none());
+        assert!(report.capacity_mah().is_none());
     }
 }

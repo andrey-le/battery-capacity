@@ -1,14 +1,29 @@
 //! Periodic battery sampling into a CSV file.
 //!
-//! `--monitor <seconds>` prints the battery report and then samples
+//! `--monitor [seconds]` prints the battery report and then samples
 //! `BatteryStatus` once per second until the measurement window expires or the
-//! user presses Ctrl-C. Every sample is appended to a CSV file named after the
-//! local start time.
+//! user presses Ctrl-C. Every sample is printed to the console and appended to
+//! a CSV file named after the local start time.
 //!
 //! Sign convention: current and power are positive while the battery is
 //! discharging (the laptop runs from the battery) and negative while it is
 //! charging. The direction is taken from the `Charging`/`Discharging` flags of
 //! `BatteryStatus`, so the driver decides it, not the sign of the raw rate.
+//!
+//! ACPI reports "unknown" as `0x80000000` for rates and `0xFFFFFFFF` for
+//! capacities and voltages. Those sentinels used to leak into the CSV as
+//! `-2147483648 mW` and absurd currents such as `-189958748.2 mA`. Samples are
+//! now classified before any arithmetic:
+//!
+//! * [`SampleState::Invalid`] — a sentinel, a missing value, or a value outside
+//!   the plausible range;
+//! * [`SampleState::Transient`] — the flags contradict each other while the
+//!   power source is switching (for example `PowerOnline` is still true but the
+//!   battery already reports `Discharging`).
+//!
+//! Rejected samples keep their timestamp in the CSV with empty value fields, so
+//! the time axis stays continuous, and the raw values are written to stderr
+//! whenever the state changes.
 
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -16,7 +31,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use crate::battery::{Instance, Wmi};
+use crate::battery::{Instance, Wmi, UNKNOWN_RATE, UNKNOWN_VALUE};
 use crate::error::AppError;
 
 /// Set by the console control handler when the user presses Ctrl-C.
@@ -25,12 +40,20 @@ static STOP: AtomicBool = AtomicBool::new(false);
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 const STOP_POLL: Duration = Duration::from_millis(100);
 
+/// Plausible voltage window for a laptop battery, mV.
+const MIN_VOLTAGE_MV: u32 = 1_000;
+const MAX_VOLTAGE_MV: u32 = 30_000;
+
+/// Plausible absolute rate for a laptop battery, mW (1 kW).
+const MAX_RATE_MW: i64 = 1_000_000;
+
 const STATUS_PROPERTIES: &[&str] = &[
     "Voltage",
     "ChargeRate",
     "DischargeRate",
     "Charging",
     "Discharging",
+    "PowerOnline",
 ];
 
 const CSV_HEADER: &str = "timestamp,voltage_mv,current_ma,power_mw\r\n";
@@ -67,18 +90,70 @@ unsafe extern "system" fn handle_ctrl(_ctrl_type: u32) -> i32 {
     1
 }
 
-/// One row of the CSV file.
+/// Why a sample was accepted or rejected.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum SampleState {
+    /// All values are present and consistent.
+    #[default]
+    Valid,
+    /// The driver reported a sentinel, a missing value, or an implausible one.
+    Invalid,
+    /// The flags contradict each other while the power source is switching.
+    Transient,
+}
+
+impl SampleState {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Valid => "норма",
+            Self::Invalid => "невалидно",
+            Self::Transient => "переход",
+        }
+    }
+}
+
+/// Raw `BatteryStatus` values, kept unfiltered for diagnostics.
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
+struct RawStatus {
+    voltage_mv: Option<u32>,
+    charge_rate_mw: Option<i64>,
+    discharge_rate_mw: Option<i64>,
+    charging: Option<bool>,
+    discharging: Option<bool>,
+    power_online: Option<bool>,
+}
+
+impl RawStatus {
+    fn describe(&self) -> String {
+        format!(
+            "Voltage={} mV, ChargeRate={} mW, DischargeRate={} mW, \
+             Charging={}, Discharging={}, PowerOnline={}",
+            number(self.voltage_mv),
+            number(self.charge_rate_mw),
+            number(self.discharge_rate_mw),
+            flag(self.charging),
+            flag(self.discharging),
+            flag(self.power_online),
+        )
+    }
+}
+
+/// One row of the CSV file.
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct Sample {
+    state: SampleState,
     voltage_mv: Option<u32>,
     current_ma: Option<f64>,
     power_mw: Option<i64>,
+    raw: RawStatus,
 }
 
 /// What a finished monitoring session produced.
 pub struct MonitorOutcome {
     pub path: PathBuf,
     pub rows: u64,
+    pub invalid: u64,
+    pub transient: u64,
     pub elapsed: Duration,
     pub interrupted: bool,
 }
@@ -133,7 +208,7 @@ where
         None => println!("Мониторинг: {} (до Ctrl-C)", path.display()),
     }
     println!(
-        "{:<19}  {:>10}  {:>10}  {:>9}",
+        "{:<19}  {:>10}  {:>10}  {:>9}  Состояние",
         "Время", "Напряжение", "Ток", "Мощность"
     );
     let _ = std::io::stdout().flush();
@@ -142,7 +217,10 @@ where
     let start = Instant::now();
     let mut next = start;
     let mut rows = 0u64;
+    let mut invalid = 0u64;
+    let mut transient = 0u64;
     let mut interrupted = false;
+    let mut last_state = SampleState::Valid;
 
     loop {
         if STOP.load(Ordering::SeqCst) {
@@ -154,6 +232,24 @@ where
         }
 
         let sample = sampler()?;
+        match sample.state {
+            SampleState::Valid => {}
+            SampleState::Invalid => invalid += 1,
+            SampleState::Transient => transient += 1,
+        }
+        if sample.state != last_state {
+            if sample.state == SampleState::Valid {
+                eprintln!("battery: телеметрия восстановлена");
+            } else {
+                eprintln!(
+                    "battery: {} — {}",
+                    sample.state.label(),
+                    sample.raw.describe()
+                );
+            }
+            last_state = sample.state;
+        }
+
         let timestamp = format_timestamp(&local_time());
         writer
             .write_all(format_row(&timestamp, &sample).as_bytes())
@@ -184,6 +280,8 @@ where
     Ok(MonitorOutcome {
         path,
         rows,
+        invalid,
+        transient,
         elapsed: start.elapsed(),
         interrupted,
     })
@@ -191,40 +289,89 @@ where
 
 fn read_sample(wmi: &Wmi) -> Result<Sample, AppError> {
     let instances = wmi.instances("BatteryStatus", STATUS_PROPERTIES)?;
-    Ok(instances.first().map_or_else(Sample::default, sample_from))
+    Ok(match instances.first() {
+        Some(instance) => sample_from(instance),
+        None => Sample {
+            state: SampleState::Invalid,
+            voltage_mv: None,
+            current_ma: None,
+            power_mw: None,
+            raw: RawStatus::default(),
+        },
+    })
 }
 
 fn sample_from(instance: &Instance) -> Sample {
-    compute(
-        instance.u32("Voltage").filter(|voltage| *voltage != 0),
-        instance.bool("Charging").unwrap_or(false),
-        instance.bool("Discharging").unwrap_or(false),
-        instance.i64("ChargeRate"),
-        instance.i64("DischargeRate"),
-    )
+    classify(RawStatus {
+        voltage_mv: instance.u32("Voltage"),
+        charge_rate_mw: instance.i64("ChargeRate"),
+        discharge_rate_mw: instance.i64("DischargeRate"),
+        charging: instance.bool("Charging"),
+        discharging: instance.bool("Discharging"),
+        power_online: instance.bool("PowerOnline"),
+    })
 }
 
-/// Builds a sample from raw `BatteryStatus` values.
-fn compute(
-    voltage_mv: Option<u32>,
-    charging: bool,
-    discharging: bool,
-    charge_rate: Option<i64>,
-    discharge_rate: Option<i64>,
-) -> Sample {
-    let (rate, sign) = direction(charging, discharging, charge_rate, discharge_rate);
+/// Validates raw values and derives current and power.
+fn classify(raw: RawStatus) -> Sample {
+    if is_transient(&raw) {
+        return Sample {
+            state: SampleState::Transient,
+            voltage_mv: None,
+            current_ma: None,
+            power_mw: None,
+            raw,
+        };
+    }
+
+    let voltage = raw
+        .voltage_mv
+        .filter(|value| *value != UNKNOWN_VALUE)
+        .filter(|value| (MIN_VOLTAGE_MV..=MAX_VOLTAGE_MV).contains(value));
+    let charge_rate = raw
+        .charge_rate_mw
+        .filter(|rate| *rate != UNKNOWN_RATE)
+        .filter(|rate| rate.abs() <= MAX_RATE_MW);
+    let discharge_rate = raw
+        .discharge_rate_mw
+        .filter(|rate| *rate != UNKNOWN_RATE)
+        .filter(|rate| rate.abs() <= MAX_RATE_MW);
+
+    let (rate, sign) = direction(&raw, charge_rate, discharge_rate);
     let power_mw = rate.map(|rate| rate * sign);
-    let current_ma = match (power_mw, voltage_mv) {
-        (Some(power), Some(voltage)) if voltage > 0 => {
-            Some(power as f64 / voltage as f64 * 1000.0)
-        }
+    let current_ma = match (power_mw, voltage) {
+        (Some(power), Some(voltage)) => Some(power as f64 / voltage as f64 * 1000.0),
         _ => None,
     };
 
+    let state = if power_mw.is_some() && voltage.is_some() {
+        SampleState::Valid
+    } else {
+        SampleState::Invalid
+    };
+
     Sample {
-        voltage_mv,
+        state,
+        voltage_mv: voltage,
         current_ma,
         power_mw,
+        raw,
+    }
+}
+
+/// Detects the contradictory flag combinations seen while the power source
+/// switches.
+fn is_transient(raw: &RawStatus) -> bool {
+    let charging = raw.charging == Some(true);
+    let discharging = raw.discharging == Some(true);
+
+    if charging && discharging {
+        return true;
+    }
+    match raw.power_online {
+        Some(true) => discharging,
+        Some(false) => charging,
+        None => false,
     }
 }
 
@@ -232,11 +379,13 @@ fn compute(
 ///
 /// `+1` means the battery is discharging, `-1` means it is charging.
 fn direction(
-    charging: bool,
-    discharging: bool,
+    raw: &RawStatus,
     charge_rate: Option<i64>,
     discharge_rate: Option<i64>,
 ) -> (Option<i64>, i64) {
+    let charging = raw.charging == Some(true);
+    let discharging = raw.discharging == Some(true);
+
     if discharging {
         (discharge_rate, 1)
     } else if charging {
@@ -276,7 +425,22 @@ fn format_console_row(timestamp: &str, sample: &Sample) -> String {
         .power_mw
         .map_or_else(|| DASH.to_string(), |value| format!("{value} mW"));
 
-    format!("{timestamp:<19}  {voltage:>10}  {current:>10}  {power:>9}")
+    format!(
+        "{timestamp:<19}  {voltage:>10}  {current:>10}  {power:>9}  {}",
+        sample.state.label()
+    )
+}
+
+fn number<T: std::fmt::Display>(value: Option<T>) -> String {
+    value.map_or_else(|| DASH.to_string(), |value| value.to_string())
+}
+
+fn flag(value: Option<bool>) -> &'static str {
+    match value {
+        Some(true) => "true",
+        Some(false) => "false",
+        None => DASH,
+    }
 }
 
 fn local_time() -> WinSystemTime {
@@ -320,54 +484,189 @@ fn write_error(error: std::io::Error) -> AppError {
 mod tests {
     use super::*;
 
+    fn raw(
+        voltage_mv: Option<u32>,
+        charge_rate_mw: Option<i64>,
+        discharge_rate_mw: Option<i64>,
+        charging: Option<bool>,
+        discharging: Option<bool>,
+        power_online: Option<bool>,
+    ) -> RawStatus {
+        RawStatus {
+            voltage_mv,
+            charge_rate_mw,
+            discharge_rate_mw,
+            charging,
+            discharging,
+            power_online,
+        }
+    }
+
+    fn valid_discharge() -> Sample {
+        classify(raw(
+            Some(12_000),
+            Some(0),
+            Some(12_000),
+            Some(false),
+            Some(true),
+            Some(false),
+        ))
+    }
+
     #[test]
-    fn discharging_is_positive() {
-        let sample = compute(Some(12_000), false, true, Some(0), Some(12_000));
+    fn valid_discharge_is_positive() {
+        let sample = valid_discharge();
+        assert_eq!(sample.state, SampleState::Valid);
         assert_eq!(sample.power_mw, Some(12_000));
         assert_eq!(sample.current_ma, Some(1_000.0));
     }
 
     #[test]
-    fn charging_is_negative() {
-        let sample = compute(Some(12_000), true, false, Some(6_000), Some(0));
+    fn valid_charge_is_negative() {
+        let sample = classify(raw(
+            Some(12_000),
+            Some(6_000),
+            Some(0),
+            Some(true),
+            Some(false),
+            Some(true),
+        ));
+        assert_eq!(sample.state, SampleState::Valid);
         assert_eq!(sample.power_mw, Some(-6_000));
         assert_eq!(sample.current_ma, Some(-500.0));
     }
 
     #[test]
-    fn idle_has_no_power() {
-        let sample = compute(Some(12_000), false, false, None, None);
+    fn unknown_rate_sentinel_is_invalid() {
+        let sample = classify(raw(
+            Some(11_300),
+            Some(0),
+            Some(i32::MIN as i64),
+            Some(false),
+            Some(true),
+            Some(false),
+        ));
+        assert_eq!(sample.state, SampleState::Invalid);
         assert_eq!(sample.power_mw, None);
         assert_eq!(sample.current_ma, None);
     }
 
     #[test]
-    fn zero_voltage_has_no_current() {
-        let sample = compute(Some(0), false, true, Some(0), Some(5_000));
-        assert_eq!(sample.power_mw, Some(5_000));
+    fn unknown_rate_never_produces_wild_current() {
+        let sample = classify(raw(
+            Some(11_300),
+            Some(i32::MIN as i64),
+            Some(i32::MIN as i64),
+            Some(false),
+            Some(true),
+            Some(false),
+        ));
+        assert!(sample.current_ma.is_none());
+        assert!(sample.power_mw.is_none());
+    }
+
+    #[test]
+    fn unknown_voltage_sentinel_is_invalid() {
+        let sample = classify(raw(
+            Some(u32::MAX),
+            Some(0),
+            Some(12_000),
+            Some(false),
+            Some(true),
+            Some(false),
+        ));
+        assert_eq!(sample.state, SampleState::Invalid);
+        assert_eq!(sample.voltage_mv, None);
+        assert_eq!(sample.power_mw, Some(12_000));
         assert_eq!(sample.current_ma, None);
     }
 
     #[test]
-    fn falls_back_to_positive_rate_without_flags() {
-        let sample = compute(Some(10_000), false, false, Some(0), Some(2_000));
-        assert_eq!(sample.power_mw, Some(2_000));
-        assert_eq!(sample.current_ma, Some(200.0));
+    fn out_of_range_voltage_is_invalid() {
+        for voltage in [0, 500, 50_000] {
+            let sample = classify(raw(
+                Some(voltage),
+                Some(0),
+                Some(12_000),
+                Some(false),
+                Some(true),
+                Some(false),
+            ));
+            assert_eq!(sample.state, SampleState::Invalid, "voltage {voltage}");
+            assert_eq!(sample.voltage_mv, None);
+        }
     }
 
     #[test]
-    fn falls_back_to_negative_rate_without_flags() {
-        let sample = compute(Some(10_000), false, false, Some(2_000), Some(0));
-        assert_eq!(sample.power_mw, Some(-2_000));
-        assert_eq!(sample.current_ma, Some(-200.0));
+    fn out_of_range_rate_is_invalid() {
+        let sample = classify(raw(
+            Some(12_000),
+            Some(0),
+            Some(2_000_000),
+            Some(false),
+            Some(true),
+            Some(false),
+        ));
+        assert_eq!(sample.state, SampleState::Invalid);
+        assert_eq!(sample.power_mw, None);
+    }
+
+    #[test]
+    fn contradictory_flags_are_transient() {
+        let sample = classify(raw(
+            Some(12_000),
+            Some(5_000),
+            Some(5_000),
+            Some(true),
+            Some(true),
+            Some(true),
+        ));
+        assert_eq!(sample.state, SampleState::Transient);
+        assert_eq!(sample.power_mw, None);
+        assert_eq!(sample.current_ma, None);
+    }
+
+    #[test]
+    fn discharging_while_on_ac_is_transient() {
+        let sample = classify(raw(
+            Some(12_000),
+            Some(0),
+            Some(12_000),
+            Some(false),
+            Some(true),
+            Some(true),
+        ));
+        assert_eq!(sample.state, SampleState::Transient);
+    }
+
+    #[test]
+    fn charging_while_on_battery_is_transient() {
+        let sample = classify(raw(
+            Some(12_000),
+            Some(6_000),
+            Some(0),
+            Some(true),
+            Some(false),
+            Some(false),
+        ));
+        assert_eq!(sample.state, SampleState::Transient);
+    }
+
+    #[test]
+    fn idle_without_flags_is_invalid() {
+        let sample = classify(raw(Some(12_000), None, None, None, None, None));
+        assert_eq!(sample.state, SampleState::Invalid);
+        assert_eq!(sample.power_mw, None);
     }
 
     #[test]
     fn formats_csv_row() {
         let sample = Sample {
+            state: SampleState::Valid,
             voltage_mv: Some(12_400),
             current_ma: Some(1_008.06),
             power_mw: Some(12_500),
+            raw: RawStatus::default(),
         };
         assert_eq!(
             format_row("2026-12-24 12:00:00", &sample),
@@ -376,30 +675,66 @@ mod tests {
     }
 
     #[test]
-    fn formats_empty_csv_row() {
+    fn writes_known_fields_for_invalid_sample() {
+        let sample = classify(raw(
+            Some(11_300),
+            Some(0),
+            Some(i32::MIN as i64),
+            Some(false),
+            Some(true),
+            Some(false),
+        ));
         assert_eq!(
-            format_row("2026-12-24 12:00:00", &Sample::default()),
-            "2026-12-24 12:00:00,,,\r\n"
+            format_row("2026-12-24 12:00:00", &sample),
+            "2026-12-24 12:00:00,11300,,\r\n"
         );
     }
 
     #[test]
     fn formats_console_row() {
         let sample = Sample {
+            state: SampleState::Valid,
             voltage_mv: Some(12_400),
             current_ma: Some(1_008.06),
             power_mw: Some(12_500),
+            raw: RawStatus::default(),
         };
         assert_eq!(
             format_console_row("2026-12-24 12:00:00", &sample),
-            "2026-12-24 12:00:00    12400 mV   1008.1 mA   12500 mW"
+            "2026-12-24 12:00:00    12400 mV   1008.1 mA   12500 mW  норма"
         );
     }
 
     #[test]
-    fn console_row_marks_missing_values() {
-        let row = format_console_row("2026-12-24 12:00:00", &Sample::default());
-        assert_eq!(row.matches('—').count(), 3);
+    fn console_row_marks_invalid_sample() {
+        let sample = classify(raw(
+            Some(11_300),
+            Some(0),
+            Some(i32::MIN as i64),
+            Some(false),
+            Some(true),
+            Some(false),
+        ));
+        let row = format_console_row("2026-12-24 12:00:00", &sample);
+        assert!(row.ends_with("невалидно"));
+        assert!(row.contains("11300 mV"));
+        assert_eq!(row.matches('—').count(), 2);
+    }
+
+    #[test]
+    fn describes_raw_values_for_diagnostics() {
+        let raw = raw(
+            Some(11_300),
+            Some(0),
+            Some(i32::MIN as i64),
+            Some(false),
+            Some(true),
+            Some(false),
+        );
+        let text = raw.describe();
+        assert!(text.contains("Voltage=11300 mV"));
+        assert!(text.contains("DischargeRate=-2147483648 mW"));
+        assert!(text.contains("Discharging=true"));
     }
 
     #[test]
@@ -436,16 +771,11 @@ mod tests {
     fn writes_header_and_one_row_per_second() {
         let directory = temp_directory("rows");
 
-        let outcome = run_inner(Some(1), &directory, || {
-            Ok(Sample {
-                voltage_mv: Some(12_000),
-                current_ma: Some(1_000.0),
-                power_mw: Some(12_000),
-            })
-        })
-        .unwrap();
+        let outcome = run_inner(Some(1), &directory, || Ok(valid_discharge())).unwrap();
 
         assert_eq!(outcome.rows, 1);
+        assert_eq!(outcome.invalid, 0);
+        assert_eq!(outcome.transient, 0);
         assert!(!outcome.interrupted);
         assert!(outcome.path.starts_with(&directory));
 
@@ -454,6 +784,29 @@ mod tests {
         assert_eq!(lines[0], "timestamp,voltage_mv,current_ma,power_mw");
         assert_eq!(lines.len(), 2);
         assert!(lines[1].ends_with(",12000,1000.0,12000"));
+
+        std::fs::remove_dir_all(&directory).ok();
+    }
+
+    #[test]
+    fn counts_rejected_samples() {
+        let directory = temp_directory("counts");
+
+        let outcome = run_inner(Some(1), &directory, || {
+            Ok(classify(raw(
+                Some(11_300),
+                Some(0),
+                Some(i32::MIN as i64),
+                Some(false),
+                Some(true),
+                Some(false),
+            )))
+        })
+        .unwrap();
+
+        assert_eq!(outcome.rows, 1);
+        assert_eq!(outcome.invalid, 1);
+        assert_eq!(outcome.transient, 0);
 
         std::fs::remove_dir_all(&directory).ok();
     }

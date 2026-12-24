@@ -413,6 +413,14 @@ unsafe extern "system" {
     fn VariantClear(pvarg: *mut Variant) -> Hresult;
 }
 
+/// `BATTERY_UNKNOWN_RATE` from the Windows battery API: the driver cannot
+/// report the charge or discharge rate right now.
+pub const UNKNOWN_RATE: i64 = i32::MIN as i64;
+
+/// `BATTERY_UNKNOWN_CAPACITY`, `BATTERY_UNKNOWN_VOLTAGE` and
+/// `BATTERY_UNKNOWN_TIME` all use `0xFFFFFFFF`.
+pub const UNKNOWN_VALUE: u32 = u32::MAX;
+
 /// Errors produced while reading the battery data.
 #[derive(Debug)]
 pub enum BatteryError {
@@ -588,6 +596,19 @@ impl Instance {
     pub fn string(&self, name: &str) -> Option<String> {
         let variant = self.variant(name).ok()?;
         variant_to_string(variant.get()).ok()
+    }
+
+    /// Reads a signed rate in mW, treating `BATTERY_UNKNOWN_RATE` as missing.
+    ///
+    /// ACPI uses `0x80000000` (`i32::MIN`) to say "rate unknown", which is
+    /// exactly the value that used to leak into the CSV as `-2147483648`.
+    pub fn rate(&self, name: &str) -> Option<i64> {
+        self.i64(name).filter(|rate| *rate != UNKNOWN_RATE)
+    }
+
+    /// Reads an unsigned capacity or voltage, treating `0xFFFFFFFF` as missing.
+    pub fn capacity(&self, name: &str) -> Option<u32> {
+        self.u32(name).filter(|value| *value != UNKNOWN_VALUE)
     }
 
     /// Reads `FullChargedCapacity` with the strict validation used by the

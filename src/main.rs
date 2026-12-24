@@ -64,12 +64,20 @@ fn run() -> Result<(), AppError> {
             } else {
                 "Готово"
             };
-            write_text(&format!(
-                "{prefix}: {} строк за {:.1} с → {}\n",
+            let mut line = format!(
+                "{prefix}: {} строк за {:.1} с → {}",
                 outcome.rows,
                 outcome.elapsed.as_secs_f64(),
                 outcome.path.display()
-            ))
+            );
+            if outcome.invalid > 0 || outcome.transient > 0 {
+                line.push_str(&format!(
+                    " (пропущено: {} невалидных, {} переходных)",
+                    outcome.invalid, outcome.transient
+                ));
+            }
+            line.push('\n');
+            write_text(&line)
         }
     }
 }
