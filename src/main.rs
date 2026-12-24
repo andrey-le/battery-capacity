@@ -1,4 +1,5 @@
 mod battery;
+mod debug;
 mod error;
 mod monitor;
 mod render;
@@ -17,14 +18,19 @@ battery — время работы ноутбука от аккумулятор
   battery.exe --all [divisor]        полный отчёт о батарее
   battery.exe --json [divisor]       полный отчёт в формате JSON
   battery.exe --monitor [секунд]     отчёт, экран и CSV раз в секунду
+  battery.exe --debug                сырые значения BatteryStatus
   battery.exe --help                 эта справка
   battery.exe --version              версия программы
+
+  --debug можно добавить к --monitor или --all.
 
 Примеры:
   battery.exe 20737
   battery.exe --all
   battery.exe --json 20737
   battery.exe --monitor 60
+  battery.exe --monitor --debug
+  battery.exe --debug
 ";
 
 fn main() {
@@ -43,22 +49,30 @@ fn run() -> Result<(), AppError> {
             let hours = calculate(capacity, divisor)?;
             write_text(&format!("{}\n", render::format_duration(hours)))
         }
-        Command::Report { json, divisor } => {
+        Command::Report {
+            json,
+            divisor,
+            debug,
+        } => {
             let wmi = battery::Wmi::connect()?;
             let report = report::collect(&wmi)?;
-            let text = if json {
+            let mut text = if json {
                 render::render_json(&report, divisor)
             } else {
                 render::render_human(&report, divisor)
             };
+            if debug {
+                text.push('\n');
+                text.push_str(&debug::dump(&wmi)?);
+            }
             write_text(&text)
         }
-        Command::Monitor { seconds } => {
+        Command::Monitor { seconds, debug } => {
             let wmi = battery::Wmi::connect()?;
             let report = report::collect(&wmi)?;
             write_text(&render::render_human(&report, None))?;
 
-            let outcome = monitor::run(&wmi, seconds)?;
+            let outcome = monitor::run(&wmi, monitor::MonitorOptions { seconds, debug })?;
             let prefix = if outcome.interrupted {
                 "Остановлено по Ctrl-C"
             } else {
@@ -79,6 +93,10 @@ fn run() -> Result<(), AppError> {
             line.push('\n');
             write_text(&line)
         }
+        Command::Debug => {
+            let wmi = battery::Wmi::connect()?;
+            write_text(&debug::dump(&wmi)?)
+        }
     }
 }
 
@@ -90,9 +108,15 @@ enum Command {
     /// Legacy mode: divide the full charge capacity by a power draw.
     Legacy(f64),
     /// Full report, either human-readable or JSON.
-    Report { json: bool, divisor: Option<f64> },
+    Report {
+        json: bool,
+        divisor: Option<f64>,
+        debug: bool,
+    },
     /// Periodic sampling; `None` means "until Ctrl-C".
-    Monitor { seconds: Option<u64> },
+    Monitor { seconds: Option<u64>, debug: bool },
+    /// One-shot dump of the raw `BatteryStatus` fields.
+    Debug,
 }
 
 /// Parses flags and the single optional positional argument.
@@ -109,6 +133,7 @@ where
 
     let mut all = false;
     let mut json = false;
+    let mut debug = false;
     let mut help = false;
     let mut version = false;
     let mut monitor: Option<Option<u64>> = None;
@@ -120,6 +145,7 @@ where
         match text {
             "--all" => all = true,
             "--json" => json = true,
+            "--debug" => debug = true,
             "--help" | "-h" => help = true,
             "--version" | "-V" => version = true,
             "--monitor" => {
@@ -156,6 +182,17 @@ where
         return Ok(Command::Version);
     }
 
+    if debug && json {
+        return Err(AppError::Usage(
+            "параметр --debug несовместим с --json".to_string(),
+        ));
+    }
+    if debug && positional.is_some() {
+        return Err(AppError::Usage(
+            "параметр --debug не принимает делитель".to_string(),
+        ));
+    }
+
     if let Some(seconds) = monitor {
         if all || json {
             return Err(AppError::Usage(
@@ -167,7 +204,7 @@ where
                 "параметр --monitor не принимает делитель".to_string(),
             ));
         }
-        return Ok(Command::Monitor { seconds });
+        return Ok(Command::Monitor { seconds, debug });
     }
 
     if all && json {
@@ -182,7 +219,15 @@ where
     };
 
     if all || json {
-        return Ok(Command::Report { json, divisor });
+        return Ok(Command::Report {
+            json,
+            divisor,
+            debug,
+        });
+    }
+
+    if debug {
+        return Ok(Command::Debug);
     }
 
     match divisor {
@@ -292,7 +337,8 @@ mod tests {
             parse_args(args(&["--all"])).unwrap(),
             Command::Report {
                 json: false,
-                divisor: None
+                divisor: None,
+                debug: false
             }
         );
     }
@@ -303,7 +349,8 @@ mod tests {
             parse_args(args(&["--json", "20737"])).unwrap(),
             Command::Report {
                 json: true,
-                divisor: Some(20_737.0)
+                divisor: Some(20_737.0),
+                debug: false
             }
         );
     }
@@ -314,7 +361,8 @@ mod tests {
             parse_args(args(&["20737", "--all"])).unwrap(),
             Command::Report {
                 json: false,
-                divisor: Some(20_737.0)
+                divisor: Some(20_737.0),
+                debug: false
             }
         );
     }
@@ -324,7 +372,8 @@ mod tests {
         assert_eq!(
             parse_args(args(&["--monitor", "60"])).unwrap(),
             Command::Monitor {
-                seconds: Some(60)
+                seconds: Some(60),
+                debug: false
             }
         );
     }
@@ -333,7 +382,10 @@ mod tests {
     fn parses_monitor_without_value_as_unlimited() {
         assert_eq!(
             parse_args(args(&["--monitor"])).unwrap(),
-            Command::Monitor { seconds: None }
+            Command::Monitor {
+                seconds: None,
+                debug: false
+            }
         );
     }
 
@@ -341,8 +393,62 @@ mod tests {
     fn parses_monitor_zero_as_unlimited() {
         assert_eq!(
             parse_args(args(&["--monitor", "0"])).unwrap(),
-            Command::Monitor { seconds: None }
+            Command::Monitor {
+                seconds: None,
+                debug: false
+            }
         );
+    }
+
+    #[test]
+    fn parses_debug_alone() {
+        assert_eq!(parse_args(args(&["--debug"])).unwrap(), Command::Debug);
+    }
+
+    #[test]
+    fn parses_debug_with_monitor() {
+        assert_eq!(
+            parse_args(args(&["--monitor", "--debug"])).unwrap(),
+            Command::Monitor {
+                seconds: None,
+                debug: true
+            }
+        );
+        assert_eq!(
+            parse_args(args(&["--debug", "--monitor", "30"])).unwrap(),
+            Command::Monitor {
+                seconds: Some(30),
+                debug: true
+            }
+        );
+    }
+
+    #[test]
+    fn parses_debug_with_all() {
+        assert_eq!(
+            parse_args(args(&["--all", "--debug"])).unwrap(),
+            Command::Report {
+                json: false,
+                divisor: None,
+                debug: true
+            }
+        );
+    }
+
+    #[test]
+    fn rejects_debug_with_json() {
+        assert!(matches!(
+            parse_args(args(&["--json", "--debug"])),
+            Err(AppError::Usage(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_debug_with_divisor() {
+        assert!(matches!(
+            parse_args(args(&["--debug", "1000"])),
+            Err(AppError::Usage(_))
+        ));
     }
 
     #[test]

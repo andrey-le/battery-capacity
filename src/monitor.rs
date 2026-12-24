@@ -56,6 +56,17 @@ const STATUS_PROPERTIES: &[&str] = &[
     "PowerOnline",
 ];
 
+/// Properties read by `--debug`; the extra `InstanceName` identifies the pack.
+pub(crate) const DEBUG_PROPERTIES: &[&str] = &[
+    "InstanceName",
+    "Voltage",
+    "ChargeRate",
+    "DischargeRate",
+    "Charging",
+    "Discharging",
+    "PowerOnline",
+];
+
 const CSV_HEADER: &str = "timestamp,voltage_mv,current_ma,power_mw\r\n";
 
 /// Placeholder for a value the driver did not provide.
@@ -114,13 +125,13 @@ impl SampleState {
 
 /// Raw `BatteryStatus` values, kept unfiltered for diagnostics.
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
-struct RawStatus {
-    voltage_mv: Option<u32>,
-    charge_rate_mw: Option<i64>,
-    discharge_rate_mw: Option<i64>,
-    charging: Option<bool>,
-    discharging: Option<bool>,
-    power_online: Option<bool>,
+pub struct RawStatus {
+    pub voltage_mv: Option<u32>,
+    pub charge_rate_mw: Option<i64>,
+    pub discharge_rate_mw: Option<i64>,
+    pub charging: Option<bool>,
+    pub discharging: Option<bool>,
+    pub power_online: Option<bool>,
 }
 
 impl RawStatus {
@@ -158,8 +169,17 @@ pub struct MonitorOutcome {
     pub interrupted: bool,
 }
 
+/// Options for a monitoring session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MonitorOptions {
+    /// Measurement window; `None` means "until Ctrl-C".
+    pub seconds: Option<u64>,
+    /// Print the raw `BatteryStatus` values after every sample.
+    pub debug: bool,
+}
+
 /// Samples the battery until the window expires or Ctrl-C is pressed.
-pub fn run(wmi: &Wmi, seconds: Option<u64>) -> Result<MonitorOutcome, AppError> {
+pub fn run(wmi: &Wmi, options: MonitorOptions) -> Result<MonitorOutcome, AppError> {
     STOP.store(false, Ordering::SeqCst);
     let handler_registered = unsafe { SetConsoleCtrlHandler(Some(handle_ctrl), 1) } != 0;
 
@@ -171,7 +191,7 @@ pub fn run(wmi: &Wmi, seconds: Option<u64>) -> Result<MonitorOutcome, AppError> 
                 "WMI-класс BatteryStatus не вернул ни одного экземпляра".to_string(),
             ));
         }
-        run_inner(seconds, Path::new("."), || read_sample(wmi))
+        run_inner(options, Path::new("."), || read_sample(wmi))
     })();
 
     if handler_registered {
@@ -183,13 +203,14 @@ pub fn run(wmi: &Wmi, seconds: Option<u64>) -> Result<MonitorOutcome, AppError> 
 }
 
 fn run_inner<F>(
-    seconds: Option<u64>,
+    options: MonitorOptions,
     directory: &Path,
     mut sampler: F,
 ) -> Result<MonitorOutcome, AppError>
 where
     F: FnMut() -> Result<Sample, AppError>,
 {
+    let seconds = options.seconds;
     let started_at = local_time();
     let path = unique_path(directory, &file_stem(&started_at));
     let file = File::create(&path).map_err(|error| {
@@ -237,7 +258,7 @@ where
             SampleState::Invalid => invalid += 1,
             SampleState::Transient => transient += 1,
         }
-        if sample.state != last_state {
+        if !options.debug && sample.state != last_state {
             if sample.state == SampleState::Valid {
                 eprintln!("battery: телеметрия восстановлена");
             } else {
@@ -256,6 +277,9 @@ where
             .map_err(write_error)?;
         writer.flush().map_err(write_error)?;
         println!("{}", format_console_row(&timestamp, &sample));
+        if options.debug {
+            println!("    raw: {}", sample.raw.describe());
+        }
         let _ = std::io::stdout().flush();
         rows += 1;
 
@@ -301,15 +325,20 @@ fn read_sample(wmi: &Wmi) -> Result<Sample, AppError> {
     })
 }
 
-fn sample_from(instance: &Instance) -> Sample {
-    classify(RawStatus {
+/// Reads the raw `BatteryStatus` fields without filtering sentinels.
+pub(crate) fn raw_from(instance: &Instance) -> RawStatus {
+    RawStatus {
         voltage_mv: instance.u32("Voltage"),
         charge_rate_mw: instance.i64("ChargeRate"),
         discharge_rate_mw: instance.i64("DischargeRate"),
         charging: instance.bool("Charging"),
         discharging: instance.bool("Discharging"),
         power_online: instance.bool("PowerOnline"),
-    })
+    }
+}
+
+fn sample_from(instance: &Instance) -> Sample {
+    classify(raw_from(instance))
 }
 
 /// Validates raw values and derives current and power.
@@ -771,7 +800,11 @@ mod tests {
     fn writes_header_and_one_row_per_second() {
         let directory = temp_directory("rows");
 
-        let outcome = run_inner(Some(1), &directory, || Ok(valid_discharge())).unwrap();
+        let options = MonitorOptions {
+            seconds: Some(1),
+            debug: false,
+        };
+        let outcome = run_inner(options, &directory, || Ok(valid_discharge())).unwrap();
 
         assert_eq!(outcome.rows, 1);
         assert_eq!(outcome.invalid, 0);
@@ -792,7 +825,11 @@ mod tests {
     fn counts_rejected_samples() {
         let directory = temp_directory("counts");
 
-        let outcome = run_inner(Some(1), &directory, || {
+        let options = MonitorOptions {
+            seconds: Some(1),
+            debug: false,
+        };
+        let outcome = run_inner(options, &directory, || {
             Ok(classify(raw(
                 Some(11_300),
                 Some(0),
