@@ -8,6 +8,7 @@ const USAGE: &str = "\
   battery.exe <divisor>
   battery.exe --all [divisor]
   battery.exe --json [divisor]
+  battery.exe --monitor <секунд>
   battery.exe --help";
 
 /// Errors that can be reported by the command-line utility.
@@ -29,6 +30,8 @@ pub enum AppError {
     Calculation(String),
     /// Writing the result to stdout failed.
     Output(String),
+    /// The monitoring session could not create or write its CSV file.
+    Monitor(String),
 }
 
 impl AppError {
@@ -43,6 +46,7 @@ impl AppError {
             Self::InvalidCapacity(_) => 7,
             Self::Calculation(_) => 8,
             Self::Output(_) => 9,
+            Self::Monitor(_) => 10,
         }
     }
 }
@@ -69,6 +73,7 @@ impl fmt::Display for AppError {
             }
             Self::Calculation(message) => write!(f, "ошибка вычисления: {message}"),
             Self::Output(message) => write!(f, "ошибка вывода: {message}"),
+            Self::Monitor(message) => write!(f, "ошибка мониторинга: {message}"),
         }
     }
 }

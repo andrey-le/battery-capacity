@@ -1,5 +1,6 @@
 mod battery;
 mod error;
+mod monitor;
 mod render;
 mod report;
 
@@ -12,16 +13,18 @@ const HELP: &str = "\
 battery — время работы ноутбука от аккумулятора
 
 Использование:
-  battery.exe <divisor>          время работы при заданной мощности (мВт)
-  battery.exe --all [divisor]    полный отчёт о батарее
-  battery.exe --json [divisor]   полный отчёт в формате JSON
-  battery.exe --help             эта справка
-  battery.exe --version          версия программы
+  battery.exe <divisor>              время работы при заданной мощности (мВт)
+  battery.exe --all [divisor]        полный отчёт о батарее
+  battery.exe --json [divisor]       полный отчёт в формате JSON
+  battery.exe --monitor <секунд>     отчёт и запись CSV раз в секунду
+  battery.exe --help                 эта справка
+  battery.exe --version              версия программы
 
 Примеры:
   battery.exe 20737
   battery.exe --all
   battery.exe --json 20737
+  battery.exe --monitor 60
 ";
 
 fn main() {
@@ -50,6 +53,24 @@ fn run() -> Result<(), AppError> {
             };
             write_text(&text)
         }
+        Command::Monitor { seconds } => {
+            let wmi = battery::Wmi::connect()?;
+            let report = report::collect(&wmi)?;
+            write_text(&render::render_human(&report, None))?;
+
+            let outcome = monitor::run(&wmi, seconds)?;
+            let prefix = if outcome.interrupted {
+                "Остановлено по Ctrl-C"
+            } else {
+                "Готово"
+            };
+            write_text(&format!(
+                "{prefix}: {} строк за {:.1} с → {}\n",
+                outcome.rows,
+                outcome.elapsed.as_secs_f64(),
+                outcome.path.display()
+            ))
+        }
     }
 }
 
@@ -62,6 +83,8 @@ enum Command {
     Legacy(f64),
     /// Full report, either human-readable or JSON.
     Report { json: bool, divisor: Option<f64> },
+    /// Periodic sampling; `None` means "until Ctrl-C".
+    Monitor { seconds: Option<u64> },
 }
 
 /// Parses flags and the single optional positional argument.
@@ -69,22 +92,35 @@ fn parse_args<I>(args: I) -> Result<Command, AppError>
 where
     I: IntoIterator<Item = OsString>,
 {
+    let mut values = Vec::new();
+    for argument in args {
+        values.push(argument.into_string().map_err(|_| {
+            AppError::InvalidArgument("аргумент не является корректной строкой UTF-8".to_string())
+        })?);
+    }
+
     let mut all = false;
     let mut json = false;
     let mut help = false;
     let mut version = false;
+    let mut monitor: Option<Option<u64>> = None;
     let mut positional: Option<String> = None;
 
-    for argument in args {
-        let text = argument.into_string().map_err(|_| {
-            AppError::InvalidArgument("аргумент не является корректной строкой UTF-8".to_string())
-        })?;
-
-        match text.as_str() {
+    let mut index = 0;
+    while index < values.len() {
+        let text = values[index].as_str();
+        match text {
             "--all" => all = true,
             "--json" => json = true,
             "--help" | "-h" => help = true,
             "--version" | "-V" => version = true,
+            "--monitor" => {
+                index += 1;
+                let value = values.get(index).ok_or_else(|| {
+                    AppError::Usage("параметр --monitor требует число секунд".to_string())
+                })?;
+                monitor = Some(parse_seconds(value)?);
+            }
             other if other.starts_with("--") => {
                 return Err(AppError::Usage(format!(
                     "неизвестный параметр {other:?}"
@@ -99,6 +135,7 @@ where
                 positional = Some(other.to_string());
             }
         }
+        index += 1;
     }
 
     if help {
@@ -107,6 +144,21 @@ where
     if version {
         return Ok(Command::Version);
     }
+
+    if let Some(seconds) = monitor {
+        if all || json {
+            return Err(AppError::Usage(
+                "параметр --monitor несовместим с --all и --json".to_string(),
+            ));
+        }
+        if positional.is_some() {
+            return Err(AppError::Usage(
+                "параметр --monitor не принимает делитель".to_string(),
+            ));
+        }
+        return Ok(Command::Monitor { seconds });
+    }
+
     if all && json {
         return Err(AppError::Usage(
             "параметры --all и --json взаимоисключающие".to_string(),
@@ -127,6 +179,19 @@ where
         None => Err(AppError::Usage(
             "не передан обязательный аргумент <divisor>".to_string(),
         )),
+    }
+}
+
+/// Parses the `--monitor` window; `0` means "until Ctrl-C".
+fn parse_seconds(text: &str) -> Result<Option<u64>, AppError> {
+    let seconds: u64 = text.parse().map_err(|_| {
+        AppError::InvalidArgument(format!("{text:?} не является целым числом секунд"))
+    })?;
+
+    if seconds == 0 {
+        Ok(None)
+    } else {
+        Ok(Some(seconds))
     }
 }
 
@@ -241,6 +306,64 @@ mod tests {
                 divisor: Some(20_737.0)
             }
         );
+    }
+
+    #[test]
+    fn parses_monitor_window() {
+        assert_eq!(
+            parse_args(args(&["--monitor", "60"])).unwrap(),
+            Command::Monitor {
+                seconds: Some(60)
+            }
+        );
+    }
+
+    #[test]
+    fn parses_monitor_without_limit() {
+        assert_eq!(
+            parse_args(args(&["--monitor", "0"])).unwrap(),
+            Command::Monitor { seconds: None }
+        );
+    }
+
+    #[test]
+    fn rejects_monitor_without_value() {
+        assert!(matches!(
+            parse_args(args(&["--monitor"])),
+            Err(AppError::Usage(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_monitor_with_non_numeric_value() {
+        assert!(matches!(
+            parse_args(args(&["--monitor", "abc"])),
+            Err(AppError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            parse_args(args(&["--monitor", "-5"])),
+            Err(AppError::InvalidArgument(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_monitor_with_report_flags() {
+        assert!(matches!(
+            parse_args(args(&["--monitor", "60", "--all"])),
+            Err(AppError::Usage(_))
+        ));
+        assert!(matches!(
+            parse_args(args(&["--json", "--monitor", "60"])),
+            Err(AppError::Usage(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_monitor_with_divisor() {
+        assert!(matches!(
+            parse_args(args(&["--monitor", "60", "1000"])),
+            Err(AppError::Usage(_))
+        ));
     }
 
     #[test]
